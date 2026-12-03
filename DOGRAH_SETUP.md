@@ -46,7 +46,13 @@ In the Dograh agent: **Configure Widget**
 2. **Allowed Domains**: add your app's domain, for example `avatar.yourdomain.com`.
 3. **Widget Type**: Voice.
 4. **Embed mode**: Headless (Bring Your Own UI). OctaveBroadcast provides the buttons and the avatar.
-5. Save, copy the generated embed code (a single `<script ...>` tag).
+5. Save, copy the whole generated embed code (the `<!-- Dograh Widget -->` block with its `<script>` lines).
+
+**Self-hosted Dograh:** the embed code must load the widget from Dograh's public address, for example
+`https://voice.yourdomain.com/embed/dograh-widget.js?...`. If it shows `http://localhost:3010/...`, set
+`UI_APP_URL` in Dograh's environment to its public https address, restart Dograh and copy the code again (or replace
+`http://localhost:3010` with that address in the pasted code). OctaveBroadcast refuses localhost widget addresses
+because viewers' devices can't reach them.
 
 In OctaveBroadcast: **Plays & links** → your play → paste the code into **Dograh embed code** → Save.
 

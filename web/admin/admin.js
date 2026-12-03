@@ -414,7 +414,7 @@
       add(avatar, mine.map(function (a) { return h("option", { value: a.id, text: a.name + (a.status === "ready" ? "" : " (" + a.status + ")"), selected: a.id === keep }); }));
     }
     fillAvatars();
-    var snippet = h("textarea", { placeholder: p.widget_configured ? "Leave empty to keep the current widget settings" : "<script src=\"https://…/dograh-widget.js\" …></script>" });
+    var snippet = h("textarea", { placeholder: p.widget_configured ? "Leave empty to keep the current widget settings" : "Paste the whole <!-- Dograh Widget --> code from Dograh → Configure Widget" });
     var origins = h("textarea", { placeholder: "https://www.octave-consultancy.com", style: "min-height:60px" });
     origins.value = (p.embed_origins || []).join("\n");
     var active = h("input", { type: "checkbox", checked: p.active });
