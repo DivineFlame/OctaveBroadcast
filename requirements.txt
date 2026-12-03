@@ -1,0 +1,17 @@
+# Tested together on Python 3.12
+fastapi==0.165.0
+uvicorn[standard]==0.54.0
+python-multipart==0.0.34
+pydantic==2.14.4
+sqlalchemy==2.1.9
+alembic==1.20.1
+segno==1.6.6
+psycopg[binary]==3.3.9
+redis==8.2.0
+rq==3.0.0
+pyjwt==2.15.1
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+mediapipe==1.2.3
+pillow==13.0.0
+tzdata==2026.6

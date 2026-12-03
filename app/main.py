@@ -1,0 +1,117 @@
+"""OctaveBroadcast web app: admin API, public talk page and avatar media."""
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from .config import get_settings
+from .db import get_db, get_engine, init_db, session_scope
+from .maintenance import run_periodically
+from .models import Play
+from .routers import auth, avatars, plays, runs, scripts, users, workspaces
+from .security import ensure_admin_user
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("octavebroadcast")
+
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        try:
+            init_db()
+            with session_scope() as db:
+                ensure_admin_user(db)
+        except Exception:  # noqa: BLE001  (another worker may be creating tables at the same time)
+            log.warning("Database init at startup skipped", exc_info=True)
+        if settings.secret_key == "change-me-in-production" or len(settings.secret_key) < 32:
+            log.warning("SECRET_KEY is missing or short: set a random value of at least 32 characters")
+        if not settings.webhook_token:
+            log.warning("DOGRAH_WEBHOOK_TOKEN is not set: the Dograh webhook endpoint will reject all calls")
+        housekeeping = asyncio.create_task(run_periodically())
+        try:
+            yield
+        finally:
+            housekeeping.cancel()
+
+    app = FastAPI(title="OctaveBroadcast", docs_url="/api/docs", openapi_url="/api/openapi.json", redoc_url=None,
+                  lifespan=lifespan)
+
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        if request.url.path.startswith("/admin") or request.url.path.startswith("/api/"):
+            response.headers.setdefault("X-Frame-Options", "DENY")
+        if request.url.path.startswith("/media/"):
+            response.headers.setdefault("Cache-Control", "public, max-age=86400")
+            response.headers.setdefault("Access-Control-Allow-Origin", "*")
+        return response
+
+    app.include_router(auth.router)
+    app.include_router(avatars.router)
+    app.include_router(plays.router)
+    app.include_router(scripts.router)
+    app.include_router(users.router)
+    app.include_router(workspaces.router)
+    app.include_router(runs.admin_router)
+    app.include_router(runs.public_router)
+    app.include_router(runs.webhook_router)
+
+    @app.get("/healthz", include_in_schema=False)
+    def healthz():
+        try:
+            with get_engine().connect() as conn:
+                conn.execute(text("SELECT 1"))
+        except Exception as exc:  # pragma: no cover
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
+        return {"ok": True}
+
+    @app.get("/", include_in_schema=False)
+    def root():
+        return RedirectResponse("/admin/")
+
+    @app.get("/admin", include_in_schema=False)
+    def admin_redirect():
+        return RedirectResponse("/admin/")
+
+    @app.get("/admin/", include_in_schema=False)
+    def admin_index():
+        return FileResponse(WEB_DIR / "admin" / "index.html", headers={"Cache-Control": "no-cache"})
+
+    @app.get("/t/{slug}", include_in_schema=False)
+    def talk_page(slug: str):
+        return FileResponse(WEB_DIR / "talk" / "index.html", headers={
+            "Cache-Control": "no-cache",
+            "Content-Security-Policy": "frame-ancestors 'self'",
+        })
+
+    @app.get("/embed/{slug}", include_in_schema=False)
+    def embed_page(slug: str, db: Session = Depends(get_db)):
+        """The talk page for iframes on the websites listed in the play's embed settings."""
+        play = db.query(Play).filter(Play.slug == slug.lower()).first()
+        origins = " ".join(o for o in (play.embed_origins if play else "").split("\n") if o)
+        return FileResponse(WEB_DIR / "talk" / "index.html", headers={
+            "Cache-Control": "no-cache",
+            "Content-Security-Policy": f"frame-ancestors 'self' {origins}".strip(),
+        })
+
+    app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
+    app.mount("/media/avatars", StaticFiles(directory=settings.avatars_dir, check_dir=False), name="avatars")
+    return app
+
+
+app = create_app()

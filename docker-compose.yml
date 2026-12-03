@@ -1,0 +1,93 @@
+# OctaveBroadcast for Dokploy (Docker Compose deployment).
+# In Dokploy: set the variables from .env.example in the Environment tab, then in the Domains tab
+# point your domain at service "app", port 8000, with HTTPS on.
+
+x-app-env: &app-env
+  PUBLIC_BASE_URL: ${PUBLIC_BASE_URL}
+  DATABASE_URL: postgresql+psycopg://octave:${POSTGRES_PASSWORD}@postgres:5432/octavebroadcast
+  REDIS_URL: redis://redis:6379/0
+  SECRET_KEY: ${SECRET_KEY}
+  ADMIN_EMAIL: ${ADMIN_EMAIL}
+  ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+  DOGRAH_WEBHOOK_TOKEN: ${DOGRAH_WEBHOOK_TOKEN}
+  DOGRAH_API_KEY: ${DOGRAH_API_KEY:-}
+  DOGRAH_API_URL: ${DOGRAH_API_URL:-https://app.dograh.com}
+  DOGRAH_APP_URL: ${DOGRAH_APP_URL:-}
+  COOKIE_SECURE: ${COOKIE_SECURE:-true}
+  MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-1024}
+  MAX_MOUTH_PATCHES: ${MAX_MOUTH_PATCHES:-240}
+  KEEP_SOURCE_VIDEO: ${KEEP_SOURCE_VIDEO:-true}
+  RUN_RETENTION_DAYS: ${RUN_RETENTION_DAYS:-0}
+  APP_TIMEZONE: ${APP_TIMEZONE:-Asia/Kolkata}
+  QUEUE_MODE: rq
+
+services:
+  app:
+    build: .
+    image: octavebroadcast:latest
+    restart: unless-stopped
+    environment:
+      <<: *app-env
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
+    volumes:
+      - app_data:/data
+    expose:
+      - "8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+
+  worker:
+    build: .
+    image: octavebroadcast:latest
+    restart: unless-stopped
+    command: ["rq", "worker", "avatars", "--url", "redis://redis:6379/0", "--path", "/app"]
+    environment:
+      <<: *app-env
+    volumes:
+      - app_data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: octave
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: octavebroadcast
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U octave -d octavebroadcast"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  app_data:
+  pg_data:
+  redis_data:

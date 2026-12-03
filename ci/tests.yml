@@ -1,0 +1,28 @@
+# Move this file to .github/workflows/tests.yml in your repository to run tests on every push.
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install FFmpeg and libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg libgl1 libegl1 libgles2
+      - name: Install Python packages
+        run: pip install -r requirements-dev.txt
+      - name: Check JavaScript syntax
+        run: for f in web/shared/*.js web/talk/*.js web/admin/*.js; do node --check "$f"; done
+      - name: Run tests
+        run: pytest -q
+      - name: Check the Docker image builds
+        run: docker build -t octavebroadcast:ci .

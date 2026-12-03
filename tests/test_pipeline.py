@@ -1,0 +1,67 @@
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pytest
+
+from worker import landmarks
+from worker.media import probe
+from worker.pipeline import Options, PipelineError, build_avatar_pack, ping_pong, similarity_transform
+
+
+def test_similarity_transform_recovers_rotation_and_scale():
+    src = np.array([[0.0, 0.0], [10.0, 0.0], [5.0, 8.0]])
+    ang, scale, t = np.radians(12), 1.7, np.array([3.0, -4.0])
+    rot = np.array([[np.cos(ang), -np.sin(ang)], [np.sin(ang), np.cos(ang)]])
+    dst = (scale * src @ rot.T) + t
+    m = similarity_transform(src, dst)
+    assert np.allclose(src @ m[:, :2].T + m[:, 2], dst, atol=1e-6)
+
+
+def test_ping_pong_joins_seamlessly():
+    assert ping_pong([1, 2, 3, 4]) == [1, 2, 3, 4, 3, 2]
+
+
+def test_build_pack_from_synthetic_video(synthetic_video, tmp_path):
+    from tests.tools.synthetic import SyntheticDetector
+
+    landmarks.set_detector_factory(SyntheticDetector)
+    try:
+        messages = []
+        result = build_avatar_pack(
+            synthetic_video, tmp_path / "pack", tmp_path / "private", Options(max_patches=120),
+            lambda p, m: messages.append((p, m)), work_root=tmp_path,
+        )
+    finally:
+        landmarks.set_detector_factory(None)
+
+    pack = tmp_path / "pack"
+    manifest = json.loads((pack / "manifest.json").read_text())
+    assert manifest["version"] == 1
+    assert 20 <= result.patch_count <= 120
+    assert len(manifest["items"]) == result.patch_count
+    for name in manifest["sheets"]:
+        assert (pack / name).exists()
+    for loop in ("idle", "listen"):
+        info = manifest["loops"][loop]
+        assert len(info["m"]) == info["frames"]
+        assert probe(pack / info["src"])["duration"] > 4
+    # The calm stretch (40-50 s) should be chosen for the idle loop
+    assert 39 <= result.idle_window[0] and result.idle_window[1] <= 51
+    assert result.voice_sample and (tmp_path / "private" / "voice_sample.wav").exists()
+    # Openness statistics are increasing and cover the item values
+    oq = manifest["stats"]["open_q"]
+    assert oq == sorted(oq)
+    opens = [it[3] for it in manifest["items"]]
+    assert min(opens) <= oq[5] and max(opens) >= oq[15]
+    assert messages and messages[-1][0] >= 90
+
+
+def test_rejects_short_video(tmp_path):
+    from tests.tools.synthetic import make_video
+
+    short = make_video(tmp_path / "short.mp4", seconds=10)
+    with pytest.raises(PipelineError, match="too short"):
+        build_avatar_pack(short, tmp_path / "pack", tmp_path / "private", Options(), lambda p, m: None,
+                          work_root=tmp_path)

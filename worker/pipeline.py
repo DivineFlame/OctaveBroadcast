@@ -1,0 +1,734 @@
+"""Turn an uploaded face video into an avatar pack for the browser renderer.
+
+Avatar pack (served publicly at /media/avatars/<id>/pack/):
+  manifest.json   geometry, mouth library index, loop transforms, statistics
+  idle.mp4        calm idle loop (ping-pong, seamless)
+  listen.mp4      listening loop (ping-pong, seamless)
+  mouth_N.webp    sheets of mouth images (RGBA, soft edges) in a canonical face space
+  poster.jpg      first idle frame
+A clean voice sample for cloning is written to the private folder.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import shutil
+import tempfile
+import time
+import traceback
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from . import landmarks as L
+from .media import MediaError, encode_frames, extract_audio, normalize_video, probe, read_wav_mono
+
+log = logging.getLogger("worker.pipeline")
+
+Report = Callable[[int, str], None]
+
+CANON_EYE = 160.0  # canonical distance between the outer eye corners, in canonical units (= patch pixels)
+SHEET_MAX = 2048
+MIN_PATCHES = 20
+
+
+class PipelineError(RuntimeError):
+    """An error with a message that is safe and useful to show to the user."""
+
+
+@dataclass
+class Options:
+    fps: int = 25
+    max_height: int = 720
+    max_patches: int = 240
+    loop_seconds: float = 6.0
+    idle_range: tuple[float, float] | None = None
+    listen_range: tuple[float, float] | None = None
+    model_path: str = "/models/face_landmarker.task"
+
+
+@dataclass
+class Analysis:
+    fps: int
+    width: int
+    height: int
+    pts: np.ndarray      # (n, 478, 2) float32, NaN where no face
+    faces: np.ndarray    # (n,) number of faces found
+    valid: np.ndarray    # (n,) bool: one usable face
+    open: np.ndarray     # inner-lip gap / eye distance
+    width_m: np.ndarray  # mouth-corner distance / eye distance
+    yaw: np.ndarray
+    roll: np.ndarray     # degrees
+    sharp: np.ndarray    # Laplacian variance of the mouth area
+    motion: np.ndarray   # head movement per frame / eye distance
+
+    @property
+    def n(self) -> int:
+        return len(self.valid)
+
+
+# ---------------------------------------------------------------- geometry helpers
+
+
+def similarity_transform(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
+    """Least-squares similarity (rotation, uniform scale, translation) mapping src -> dst. Returns 2x3."""
+    src = np.asarray(src, dtype=np.float64)
+    dst = np.asarray(dst, dtype=np.float64)
+    mu_s, mu_d = src.mean(axis=0), dst.mean(axis=0)
+    s0, d0 = src - mu_s, dst - mu_d
+    cov = d0.T @ s0 / len(src)
+    u, s, vt = np.linalg.svd(cov)
+    d = np.eye(2)
+    if np.linalg.det(u) * np.linalg.det(vt) < 0:
+        d[1, 1] = -1.0
+    r = u @ d @ vt
+    var_s = (s0 ** 2).sum() / len(src)
+    scale = float(np.trace(np.diag(s) @ d) / var_s) if var_s > 0 else 1.0
+    t = mu_d - scale * r @ mu_s
+    m = np.zeros((2, 3))
+    m[:, :2] = scale * r
+    m[:, 2] = t
+    return m
+
+
+def apply_affine(m: np.ndarray, pts: np.ndarray) -> np.ndarray:
+    return np.asarray(pts, dtype=np.float64) @ m[:, :2].T + m[:, 2]
+
+
+def _dist(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.hypot(*(a - b)))
+
+
+# ---------------------------------------------------------------- pass 1: analyse every frame
+
+
+def analyse_video(path: Path, detector: L.Detector, fps: int, report: Report) -> Analysis:
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        raise PipelineError("The video could not be opened after conversion.")
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    pts_list, faces, opens, widths, yaws, rolls, sharps = [], [], [], [], [], [], []
+    nan_pts = np.full((L.NUM_POINTS, 2), np.nan, dtype=np.float32)
+    i = 0
+    last_report = 0.0
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            pts, n_faces = detector.detect(frame, int(round(i * 1000.0 / fps)))
+            usable = pts is not None and pts.shape[0] >= L.NUM_POINTS
+            eye = _dist(pts[L.EYE_L_OUT], pts[L.EYE_R_OUT]) if usable else 0.0
+            if usable and eye < 24.0:  # face far too small to use
+                usable = False
+            if usable:
+                pts_list.append(pts[: L.NUM_POINTS].astype(np.float32))
+                opens.append(_dist(pts[L.LIP_UP_IN], pts[L.LIP_LO_IN]) / eye)
+                widths.append(_dist(pts[L.MOUTH_L], pts[L.MOUTH_R]) / eye)
+                dl, dr = _dist(pts[L.NOSE_TIP], pts[L.FACE_L]), _dist(pts[L.NOSE_TIP], pts[L.FACE_R])
+                yaws.append((dl - dr) / max(dl + dr, 1e-6))
+                dx, dy = pts[L.EYE_R_OUT] - pts[L.EYE_L_OUT]
+                rolls.append(math.degrees(math.atan2(dy, dx)))
+                lips = pts[L.LIPS_OUTER]
+                x0, y0 = lips.min(axis=0)
+                x1, y1 = lips.max(axis=0)
+                pad_x, pad_y = (x1 - x0) * 0.2, (y1 - y0) * 0.4
+                xa, ya = max(int(x0 - pad_x), 0), max(int(y0 - pad_y), 0)
+                xb, yb = min(int(x1 + pad_x), width), min(int(y1 + pad_y), height)
+                crop = frame[ya:yb, xa:xb]
+                if crop.size:
+                    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+                    sharps.append(float(cv2.Laplacian(gray, cv2.CV_64F).var()))
+                else:
+                    sharps.append(0.0)
+            else:
+                pts_list.append(nan_pts)
+                opens.append(np.nan)
+                widths.append(np.nan)
+                yaws.append(np.nan)
+                rolls.append(np.nan)
+                sharps.append(np.nan)
+            faces.append(n_faces)
+            i += 1
+            now = time.monotonic()
+            if now - last_report > 2.0:
+                last_report = now
+                report(10 + int(45 * min(i / total, 1.0)), f"Tracking your face: frame {i} of about {total}")
+    finally:
+        cap.release()
+    if i == 0:
+        raise PipelineError("No frames could be read from the video.")
+
+    pts_arr = np.stack(pts_list)
+    faces_arr = np.array(faces, dtype=np.int32)
+    valid = ~np.isnan(np.array(opens)) & (faces_arr == 1)
+    nose = pts_arr[:, L.NOSE_TIP, :]
+    eye = np.hypot(*(pts_arr[:, L.EYE_R_OUT, :] - pts_arr[:, L.EYE_L_OUT, :]).T)
+    motion = np.full(i, np.nan)
+    step = np.hypot(*(np.diff(nose, axis=0)).T) / np.maximum(eye[1:], 1e-6)
+    motion[1:] = step
+    motion[0] = 0.0
+    return Analysis(
+        fps=fps, width=width, height=height, pts=pts_arr, faces=faces_arr, valid=valid,
+        open=np.array(opens, dtype=np.float64), width_m=np.array(widths, dtype=np.float64),
+        yaw=np.array(yaws, dtype=np.float64), roll=np.array(rolls, dtype=np.float64),
+        sharp=np.array(sharps, dtype=np.float64), motion=motion,
+    )
+
+
+# ---------------------------------------------------------------- canonical face space
+
+
+def canonical_anchors(an: Analysis) -> np.ndarray:
+    idx = np.flatnonzero(an.valid)
+    if len(idx) > 3000:
+        idx = idx[:: len(idx) // 3000 + 1]
+    rel = []
+    for i in idx:
+        p = an.pts[i]
+        m = similarity_transform(p[[L.EYE_L_OUT, L.EYE_R_OUT]], np.array([[0.0, 0.0], [1.0, 0.0]]))
+        rel.append(apply_affine(m, p[[L.NOSE_TIP]])[0])
+    nx, ny = np.median(np.array(rel), axis=0)
+    ox, oy = 0.0, 0.0
+    return np.array([
+        [ox - CANON_EYE / 2, oy],
+        [ox + CANON_EYE / 2, oy],
+        [ox + (nx - 0.5) * CANON_EYE, oy + ny * CANON_EYE],
+    ])
+
+
+def frame_transform(pts: np.ndarray, anchors: np.ndarray) -> np.ndarray:
+    """Frame pixels -> canonical units."""
+    return similarity_transform(pts[[L.EYE_L_OUT, L.EYE_R_OUT, L.NOSE_TIP]], anchors)
+
+
+@dataclass
+class PatchGeometry:
+    x0: int
+    y0: int
+    w: int
+    h: int
+    mouth_cx: float  # in patch pixels
+    mouth_cy: float
+
+
+def patch_geometry(an: Analysis, anchors: np.ndarray) -> PatchGeometry:
+    idx = np.flatnonzero(an.valid)
+    if len(idx) > 1500:
+        idx = idx[:: len(idx) // 1500 + 1]
+    lips_all, chin_all, nose_all = [], [], []
+    for i in idx:
+        m = frame_transform(an.pts[i], anchors)
+        lips_all.append(apply_affine(m, an.pts[i][L.LIPS_OUTER]))
+        chin_all.append(apply_affine(m, an.pts[i][[L.CHIN]])[0])
+        nose_all.append(apply_affine(m, an.pts[i][[L.NOSE_TIP]])[0])
+    lips = np.mean(np.array(lips_all), axis=0)
+    chin = np.percentile(np.array(chin_all), 90, axis=0)  # lower chin position (mouth open)
+    nose = np.mean(np.array(nose_all), axis=0)
+    lx0, ly0 = lips.min(axis=0)
+    lx1, ly1 = lips.max(axis=0)
+    lw = lx1 - lx0
+    x0 = lx0 - 0.42 * lw
+    x1 = lx1 + 0.42 * lw
+    y0 = nose[1] + 0.12 * (ly0 - nose[1])
+    y1 = chin[1] + 0.15 * max(chin[1] - ly0, 1.0)
+    xi, yi = int(math.floor(x0)), int(math.floor(y0))
+    w = int(math.ceil(x1 - xi))
+    h = int(math.ceil(y1 - yi))
+    w += w % 2
+    h += h % 2
+    return PatchGeometry(x0=xi, y0=yi, w=w, h=h, mouth_cx=(lx0 + lx1) / 2 - xi, mouth_cy=(ly0 + ly1) / 2 - yi)
+
+
+def soft_mask(geo: PatchGeometry) -> np.ndarray:
+    """Soft mask centred on the mouth: a short fade above it, a longer one down to the chin.
+
+    It is fully opaque around the lips and reaches zero before every edge of the patch.
+    """
+    cx, cy = float(geo.mouth_cx), float(geo.mouth_cy)
+    ax = max(min(cx, geo.w - cx) - 2.0, 2.0)
+    a_top = max(cy - 2.0, 2.0)
+    a_bot = max(geo.h - cy - 2.0, 2.0)
+    yy, xx = np.mgrid[0:geo.h, 0:geo.w].astype(np.float32)
+    ay = np.where(yy < cy, a_top, a_bot)
+    d = np.sqrt(((xx - cx) / ax) ** 2 + ((yy - cy) / ay) ** 2)
+    soft = 0.38  # fraction of the radius used for the fade
+    t = np.clip((1.0 - d) / soft, 0.0, 1.0)
+    return (t * t * (3.0 - 2.0 * t)).astype(np.float32)  # smoothstep
+
+
+def warp_patch(frame: np.ndarray, m_canon: np.ndarray, geo: PatchGeometry) -> np.ndarray:
+    shift = np.array([[1.0, 0.0, -geo.x0], [0.0, 1.0, -geo.y0]])
+    full = np.vstack([m_canon, [0.0, 0.0, 1.0]])
+    t = shift @ full
+    return cv2.warpAffine(frame, t, (geo.w, geo.h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+
+# ---------------------------------------------------------------- loop windows
+
+
+def _window_from_range(an: Analysis, rng: tuple[float, float], label: str) -> tuple[int, int]:
+    s = max(int(round(rng[0] * an.fps)), 0)
+    e = min(int(round(rng[1] * an.fps)), an.n)
+    if e - s < an.fps * 2:
+        raise PipelineError(f"The {label} loop time range is outside the video or shorter than 2 seconds.")
+    if an.valid[s:e].mean() < 0.8:
+        raise PipelineError(f"Your face isn't clearly visible in the {label} loop time range you chose.")
+    return s, e
+
+
+def best_window(an: Analysis, length: int, motion_weight: float,
+                exclude: tuple[int, int] | None = None) -> tuple[int, int] | None:
+    n = an.n
+    length = min(length, n)
+    talk_open = np.nanmedian(an.open[an.valid]) if an.valid.any() else 1.0
+    open_n = np.where(an.valid, an.open / max(talk_open, 1e-6), np.nan)
+    motion = np.where(an.valid, an.motion * 40.0, np.nan)
+    best, best_score = None, math.inf
+    step = max(1, an.fps // 5)
+    for s in range(0, n - length + 1, step):
+        e = s + length
+        if exclude and not (e <= exclude[0] - an.fps or s >= exclude[1] + an.fps):
+            continue
+        seg_open = open_n[s:e]
+        if np.isnan(seg_open).mean() > 0.1:
+            continue
+        score = float(np.nanmean(seg_open) + 2.0 * np.nanstd(seg_open) + motion_weight * np.nanmean(motion[s:e]))
+        if score < best_score:
+            best, best_score = (s, e), score
+    return best
+
+
+def loop_transforms(an: Analysis, s: int, e: int, anchors: np.ndarray) -> list[np.ndarray]:
+    mats: list[np.ndarray | None] = []
+    for i in range(s, e):
+        mats.append(frame_transform(an.pts[i], anchors) if an.valid[i] else None)
+    known = [k for k, m in enumerate(mats) if m is not None]
+    if not known:
+        raise PipelineError("Your face wasn't found in the chosen loop.")
+    filled = []
+    for k, m in enumerate(mats):
+        if m is None:
+            nearest = min(known, key=lambda j: abs(j - k))
+            m = mats[nearest]
+        filled.append(m)
+    arr = np.stack(filled)
+    smooth = np.empty_like(arr)
+    for k in range(len(arr)):
+        a, b = max(0, k - 2), min(len(arr), k + 3)
+        smooth[k] = arr[a:b].mean(axis=0)
+    return list(smooth)
+
+
+def ping_pong(indices: list) -> list:
+    if len(indices) < 3:
+        return list(indices)
+    return list(indices) + list(indices[-2:0:-1])
+
+
+# ---------------------------------------------------------------- mouth library
+
+
+def select_mouth_frames(an: Analysis, max_patches: int) -> list[int]:
+    cand = an.valid & (np.abs(an.yaw) < 0.15) & (np.abs(an.roll) < 15.0) & ~np.isnan(an.sharp)
+    idx = np.flatnonzero(cand)
+    if len(idx) < MIN_PATCHES:
+        raise PipelineError(
+            "Not enough clear, front-facing frames of your mouth. Record facing the camera with your head mostly still."
+        )
+    # Note: sharpness is compared only within a mouth-shape bin. Open mouths have large dark areas that
+    # score lower than closed ones, so a global sharpness cut would remove the open shapes.
+    o, w = an.open[idx], an.width_m[idx]
+    o_edges = np.percentile(o, np.linspace(0, 100, 11))[1:-1]
+    w_edges = np.percentile(w, np.linspace(0, 100, 6))[1:-1]
+    ob = np.searchsorted(o_edges, o, side="right")
+    wb = np.searchsorted(w_edges, w, side="right")
+    bins: dict[tuple[int, int], list[int]] = {}
+    for k, frame_i in enumerate(idx):
+        bins.setdefault((int(ob[k]), int(wb[k])), []).append(int(frame_i))
+    quota = max(1, math.ceil(max_patches / max(len(bins), 1)))
+    picked: list[int] = []
+    for members in bins.values():
+        members.sort(key=lambda f: -an.sharp[f])
+        if len(members) >= 5:  # drop the blurriest fifth of each bin
+            members = members[: max(1, int(len(members) * 0.8))]
+        chosen: list[int] = []
+        for f in members:
+            if all(abs(f - c) >= 4 for c in chosen):
+                chosen.append(f)
+            if len(chosen) >= quota:
+                break
+        picked.extend(chosen)
+    if len(picked) > max_patches:
+        # Trim evenly across bins rather than by raw sharpness (which favours closed mouths)
+        rng = np.random.default_rng(0)
+        picked = list(rng.choice(np.array(picked), size=max_patches, replace=False))
+    if len(picked) < MIN_PATCHES:
+        raise PipelineError("Not enough varied mouth shapes were found. Talk naturally for at least 2 minutes.")
+    return sorted(int(f) for f in picked)
+
+
+def _masked_stats(lab: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    wsum = mask.sum()
+    mu = (lab * mask[..., None]).reshape(-1, 3).sum(axis=0) / wsum
+    var = (((lab - mu) ** 2) * mask[..., None]).reshape(-1, 3).sum(axis=0) / wsum
+    return mu, np.sqrt(np.maximum(var, 1e-6))
+
+
+def color_match(patch: np.ndarray, mask: np.ndarray, ref_mu: np.ndarray, ref_sd: np.ndarray) -> np.ndarray:
+    lab = cv2.cvtColor(patch, cv2.COLOR_BGR2LAB).astype(np.float32)
+    mu, sd = _masked_stats(lab, mask)
+    gain = np.clip(ref_sd / sd, 0.75, 1.33)
+    out = (lab - mu) * gain + ref_mu
+    out = 0.25 * lab + 0.75 * out  # keep some of the original look
+    return cv2.cvtColor(np.clip(out, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+
+def build_sheets(patches: list[np.ndarray], mask: np.ndarray, geo: PatchGeometry, out_dir: Path,
+                 quality: int = 82) -> tuple[list[str], list[tuple[int, int, int]]]:
+    cols = max(1, SHEET_MAX // geo.w)
+    rows = max(1, SHEET_MAX // geo.h)
+    per_sheet = cols * rows
+    alpha = (np.clip(mask, 0, 1) * 255).astype(np.uint8)
+    names: list[str] = []
+    places: list[tuple[int, int, int]] = []
+    for sheet_i in range(math.ceil(len(patches) / per_sheet)):
+        chunk = patches[sheet_i * per_sheet:(sheet_i + 1) * per_sheet]
+        used_rows = math.ceil(len(chunk) / cols)
+        sheet = np.zeros((used_rows * geo.h, min(cols, len(chunk)) * geo.w, 4), dtype=np.uint8)
+        for k, patch in enumerate(chunk):
+            r, c = divmod(k, cols)
+            y, x = r * geo.h, c * geo.w
+            rgba = np.dstack([cv2.cvtColor(patch, cv2.COLOR_BGR2RGB), alpha])
+            sheet[y:y + geo.h, x:x + geo.w] = rgba
+            places.append((sheet_i, x, y))
+        name = f"mouth_{sheet_i}.webp"
+        Image.fromarray(sheet, "RGBA").save(out_dir / name, "WEBP", quality=quality, method=4)
+        names.append(name)
+    return names, places
+
+
+# ---------------------------------------------------------------- voice sample
+
+
+def pick_voice_window(wav: np.ndarray, sr: int, seconds: float = 15.0) -> float | None:
+    if len(wav) < sr * 5:
+        return None
+    hop = sr // 2
+    frames = len(wav) // hop
+    rms = np.array([np.sqrt(np.mean(wav[k * hop:(k + 1) * hop] ** 2) + 1e-12) for k in range(frames)])
+    win = int(seconds * 2)
+    if frames <= win:
+        return 0.0
+    # Prefer steady speech: high median loudness, few silent gaps
+    best, best_score = 0, -1.0
+    floor = np.percentile(rms, 20)
+    for s in range(0, frames - win):
+        seg = rms[s:s + win]
+        score = float(np.median(seg)) * float((seg > floor * 2).mean())
+        if score > best_score:
+            best, best_score = s, score
+    return best * 0.5
+
+
+# ---------------------------------------------------------------- the full build
+
+
+@dataclass
+class BuildResult:
+    duration: float
+    patch_count: int
+    pack_bytes: int
+    idle_window: tuple[float, float]
+    listen_window: tuple[float, float]
+    valid_ratio: float
+    voice_sample: bool
+
+
+def build_avatar_pack(src: Path, pack_dir: Path, private_dir: Path, opts: Options, report: Report,
+                      work_root: Path | None = None) -> BuildResult:
+    report(2, "Checking the video")
+    try:
+        info = probe(src)
+    except MediaError as exc:
+        raise PipelineError("This file doesn't look like a playable video.") from exc
+    if info["duration"] < 30:
+        raise PipelineError("The video is too short. Record at least 1 minute (3 to 5 minutes is best).")
+    if info["duration"] > 20 * 60:
+        raise PipelineError("The video is longer than 20 minutes. Trim it to 3 to 5 minutes.")
+    if min(info["width"], info["height"]) < 360:
+        raise PipelineError("The video resolution is too low. Record at 720p or 1080p.")
+
+    work_root = work_root or src.parent
+    with tempfile.TemporaryDirectory(dir=work_root, prefix="work-") as tmp:
+        tmp_dir = Path(tmp)
+        norm = tmp_dir / "normalized.mp4"
+        report(5, "Converting the video")
+        normalize_video(src, norm, opts.fps, opts.max_height)
+
+        try:
+            detector = L.make_detector(opts.model_path)
+        except FileNotFoundError as exc:
+            raise PipelineError(f"Server setup problem: {exc}") from exc
+        try:
+            an = analyse_video(norm, detector, opts.fps, report)
+        finally:
+            detector.close()
+
+        valid_ratio = float(an.valid.mean())
+        multi_ratio = float((an.faces > 1).mean())
+        if multi_ratio > 0.2:
+            raise PipelineError("More than one face appears in the video. Record with only you in the frame.")
+        if valid_ratio < 0.6:
+            raise PipelineError(
+                "Your face wasn't found clearly in enough of the video. Face the camera with even lighting."
+            )
+
+        report(57, "Choosing the idle and listening loops")
+        loop_len = int(opts.loop_seconds * opts.fps)
+        idle = _window_from_range(an, opts.idle_range, "idle") if opts.idle_range else best_window(an, loop_len, 3.0)
+        if idle is None:
+            raise PipelineError("No calm section was found for the idle loop. Include 30 seconds of a calm idle pose.")
+        if opts.listen_range:
+            listen = _window_from_range(an, opts.listen_range, "listening")
+        else:
+            listen = best_window(an, loop_len, 1.0, exclude=idle) or idle
+
+        anchors = canonical_anchors(an)
+        geo = patch_geometry(an, anchors)
+        mask = soft_mask(geo)
+        picked = select_mouth_frames(an, opts.max_patches)
+        idle_order = ping_pong(list(range(*idle)))
+        listen_order = ping_pong(list(range(*listen)))
+        idle_m = loop_transforms(an, *idle, anchors)
+        listen_m = loop_transforms(an, *listen, anchors)
+
+        # Pass 2: read the frames we need
+        report(62, "Cutting your mouth images and loops")
+        need_loop = set(range(*idle)) | set(range(*listen))
+        need_patch = set(picked)
+        loop_jpegs: dict[int, bytes] = {}
+        patches: dict[int, np.ndarray] = {}
+        ref_patches: list[np.ndarray] = []
+        ref_frames = set(range(idle[0], idle[1], max(1, (idle[1] - idle[0]) // 8)))
+        cap = cv2.VideoCapture(str(norm))
+        i = 0
+        last = max(need_loop | need_patch)
+        try:
+            while i <= last:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                if i in need_loop:
+                    ok_enc, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 93])
+                    if ok_enc:
+                        loop_jpegs[i] = buf.tobytes()
+                if i in need_patch:
+                    patches[i] = warp_patch(frame, frame_transform(an.pts[i], anchors), geo)
+                if i in ref_frames and an.valid[i]:
+                    ref_patches.append(warp_patch(frame, frame_transform(an.pts[i], anchors), geo))
+                i += 1
+        finally:
+            cap.release()
+        missing = [k for k in need_loop if k not in loop_jpegs]
+        if missing:
+            raise PipelineError("Some frames of the video could not be read. Try exporting the video again.")
+
+        if ref_patches:
+            stats = [_masked_stats(cv2.cvtColor(p, cv2.COLOR_BGR2LAB).astype(np.float32), mask) for p in ref_patches]
+            ref_mu = np.mean([s[0] for s in stats], axis=0)
+            ref_sd = np.mean([s[1] for s in stats], axis=0)
+        else:
+            ref_mu = ref_sd = None
+        ordered = [f for f in picked if f in patches]
+        patch_imgs = [color_match(patches[f], mask, ref_mu, ref_sd) if ref_mu is not None else patches[f]
+                      for f in ordered]
+
+        stage = tmp_dir / "pack"
+        stage.mkdir()
+        report(72, "Packing the mouth images")
+        sheet_names, places = build_sheets(patch_imgs, mask, geo, stage)
+
+        report(78, "Encoding the idle and listening loops")
+        h, w = an.height, an.width
+
+        def frames_for(order: list[int]):
+            for k in order:
+                yield cv2.imdecode(np.frombuffer(loop_jpegs[k], dtype=np.uint8), cv2.IMREAD_COLOR)
+
+        encode_frames(frames_for(idle_order), w, h, opts.fps, stage / "idle.mp4")
+        encode_frames(frames_for(listen_order), w, h, opts.fps, stage / "listen.mp4")
+        poster = cv2.imdecode(np.frombuffer(loop_jpegs[idle[0]], dtype=np.uint8), cv2.IMREAD_COLOR)
+        cv2.imwrite(str(stage / "poster.jpg"), poster, [cv2.IMWRITE_JPEG_QUALITY, 88])
+
+        def canon_to_frame(m: np.ndarray) -> list[float]:
+            inv = cv2.invertAffineTransform(m)
+            # Canvas setTransform(a, b, c, d, e, f): x' = a*x + c*y + e ; y' = b*x + d*y + f
+            return [round(float(v), 4) for v in (inv[0, 0], inv[1, 0], inv[0, 1], inv[1, 1], inv[0, 2], inv[1, 2])]
+
+        idle_seq = [canon_to_frame(idle_m[k - idle[0]]) for k in idle_order]
+        listen_seq = [canon_to_frame(listen_m[k - listen[0]]) for k in listen_order]
+
+        talk = an.valid & ~np.isnan(an.open)
+        q = np.linspace(0, 100, 21)
+        manifest = {
+            "version": 1,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "fps": opts.fps,
+            "frame": {"w": w, "h": h},
+            "patch": {"x0": geo.x0, "y0": geo.y0, "w": geo.w, "h": geo.h},
+            "sheets": sheet_names,
+            # Each item: [sheet index, x, y, mouth openness, mouth width] (openness/width are / eye distance)
+            "items": [
+                [s, x, y, round(float(an.open[f]), 4), round(float(an.width_m[f]), 4)]
+                for (s, x, y), f in zip(places, ordered)
+            ],
+            "stats": {
+                "open_q": [round(float(v), 4) for v in np.percentile(an.open[talk], q)],
+                "width_q": [round(float(v), 4) for v in np.percentile(an.width_m[talk], q)],
+            },
+            "loops": {
+                "idle": {"src": "idle.mp4", "frames": len(idle_order), "m": idle_seq},
+                "listen": {"src": "listen.mp4", "frames": len(listen_order), "m": listen_seq},
+            },
+            "poster": "poster.jpg",
+        }
+        (stage / "manifest.json").write_text(json.dumps(manifest, separators=(",", ":")))
+
+        # Voice sample for cloning (from the original upload, best quality)
+        report(90, "Preparing a voice sample for cloning")
+        voice_ok = False
+        if info["has_audio"]:
+            try:
+                analysis_wav = tmp_dir / "audio16k.wav"
+                extract_audio(src, analysis_wav, sample_rate=16000)
+                wav, sr = read_wav_mono(analysis_wav)
+                start = pick_voice_window(wav, sr)
+                if start is not None:
+                    private_dir.mkdir(parents=True, exist_ok=True)
+                    extract_audio(src, private_dir / "voice_sample.wav", sample_rate=44100, start=start, duration=15.0)
+                    voice_ok = True
+            except MediaError:
+                log.warning("Voice sample extraction failed", exc_info=True)
+
+        # Swap the new pack in atomically
+        report(96, "Publishing the avatar pack")
+        pack_dir.parent.mkdir(parents=True, exist_ok=True)
+        old = pack_dir.with_name(pack_dir.name + ".old")
+        if old.exists():
+            shutil.rmtree(old)
+        if pack_dir.exists():
+            pack_dir.rename(old)
+        shutil.move(str(stage), str(pack_dir))
+        if old.exists():
+            shutil.rmtree(old, ignore_errors=True)
+
+    pack_bytes = sum(p.stat().st_size for p in pack_dir.iterdir() if p.is_file())
+    return BuildResult(
+        duration=info["duration"],
+        patch_count=len(ordered),
+        pack_bytes=pack_bytes,
+        idle_window=(idle[0] / opts.fps, idle[1] / opts.fps),
+        listen_window=(listen[0] / opts.fps, listen[1] / opts.fps),
+        valid_ratio=valid_ratio,
+        voice_sample=voice_ok,
+    )
+
+
+# ---------------------------------------------------------------- RQ entry point
+
+
+def process_avatar(avatar_id: str) -> None:
+    """Background job: build the avatar pack and record the result on the avatar row."""
+    from app.config import get_settings
+    from app.db import session_scope
+    from app.models import Avatar
+
+    settings = get_settings()
+    with session_scope() as db:
+        avatar = db.get(Avatar, avatar_id)
+        if avatar is None:
+            log.warning("Avatar %s no longer exists", avatar_id)
+            return
+        src = Path(avatar.source_path)
+        opts = Options(
+            fps=settings.processing_fps,
+            max_height=settings.max_frame_height,
+            max_patches=settings.max_mouth_patches,
+            idle_range=(avatar.idle_start, avatar.idle_end) if avatar.idle_start is not None else None,
+            listen_range=(avatar.listen_start, avatar.listen_end) if avatar.listen_start is not None else None,
+            model_path=settings.face_model_path,
+        )
+        avatar.status, avatar.progress, avatar.message = "processing", 1, "Starting"
+
+    last = {"t": 0.0}
+
+    def report(progress: int, message: str) -> None:
+        now = time.monotonic()
+        if now - last["t"] < 1.0 and progress < 95:
+            return
+        last["t"] = now
+        with session_scope() as db:
+            row = db.get(Avatar, avatar_id)
+            if row is not None:
+                row.progress = max(0, min(99, int(progress)))
+                row.message = message[:500]
+
+    try:
+        if not src.exists():
+            raise PipelineError("The uploaded video file is missing. Upload it again.")
+        result = build_avatar_pack(
+            src,
+            settings.avatars_dir / avatar_id / "pack",
+            settings.private_dir / avatar_id,
+            opts,
+            report,
+            work_root=settings.data_dir,
+        )
+    except PipelineError as exc:
+        log.info("Avatar %s failed: %s", avatar_id, exc)
+        _finish(avatar_id, "failed", str(exc))
+        return
+    except Exception as exc:  # noqa: BLE001
+        log.error("Avatar %s crashed:\n%s", avatar_id, traceback.format_exc())
+        _finish(avatar_id, "failed", f"Processing failed unexpectedly ({type(exc).__name__}). Check the worker logs.")
+        return
+
+    note = (
+        f"Ready: {result.patch_count} mouth images; idle loop {result.idle_window[0]:.0f}-{result.idle_window[1]:.0f}s, "
+        f"listening loop {result.listen_window[0]:.0f}-{result.listen_window[1]:.0f}s"
+    )
+    if not result.voice_sample:
+        note += "; no voice sample (the video has no usable audio)"
+    if not settings.keep_source_video:
+        shutil.rmtree(src.parent, ignore_errors=True)
+        note += "; original video deleted"
+    _finish(avatar_id, "ready", note, result, source_deleted=not settings.keep_source_video)
+
+
+def _finish(avatar_id: str, status: str, message: str, result: BuildResult | None = None,
+            source_deleted: bool = False) -> None:
+    from app.db import session_scope
+    from app.models import Avatar
+
+    with session_scope() as db:
+        avatar = db.get(Avatar, avatar_id)
+        if avatar is None:
+            return
+        if source_deleted:
+            avatar.source_path = ""
+        avatar.status = status
+        avatar.message = message[:1000]
+        avatar.progress = 100 if status == "ready" else avatar.progress
+        if result is not None:
+            avatar.duration_seconds = result.duration
+            avatar.patch_count = result.patch_count
+            avatar.pack_bytes = result.pack_bytes

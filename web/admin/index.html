@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OctaveBroadcast admin</title>
+  <link rel="stylesheet" href="/static/admin/admin.css">
+  <script src="/static/shared/renderer.js" defer></script>
+  <script src="/static/admin/admin.js" defer></script>
+</head>
+<body>
+  <header class="topbar" id="topbar" hidden>
+    <strong class="brand">OctaveBroadcast</strong>
+    <select id="ws-switch" class="ws-switch" aria-label="Workspace"></select>
+    <nav>
+      <a href="#/avatars" data-nav="avatars">Avatars</a>
+      <a href="#/plays" data-nav="plays">Plays &amp; links</a>
+      <a href="#/runs" data-nav="runs">Dashboard</a>
+      <a href="#/workspaces" data-nav="workspaces">Workspaces</a>
+      <a href="#/account" data-nav="account">Account</a>
+    </nav>
+    <button id="logout" class="link" type="button">Sign out</button>
+  </header>
+  <main id="app" class="container"></main>
+  <div id="toast" class="toast" hidden></div>
+</body>
+</html>

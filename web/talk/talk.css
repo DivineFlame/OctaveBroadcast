@@ -1,0 +1,30 @@
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 100%; background: #0b0d10; color: #f3f4f6;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif; }
+/* Video on top, controls underneath (never covering the face) */
+.stage { position: fixed; inset: 0; display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+#avatar { position: relative; flex: 1 1 auto; min-height: 0; width: 100%; display: block; background: #000; }
+.badge { position: absolute; top: max(12px, env(safe-area-inset-top)); left: 12px; padding: 4px 10px;
+  border-radius: 999px; background: rgba(0,0,0,.55); font-size: 12px; letter-spacing: .02em; }
+.title { position: absolute; top: max(10px, env(safe-area-inset-top)); right: 12px; left: 110px; margin: 0;
+  text-align: right; font-size: 15px; font-weight: 600; text-shadow: 0 1px 3px rgba(0,0,0,.7); }
+.center-msg { position: absolute; top: 40%; left: 50%; transform: translate(-50%, -50%); padding: 12px 18px;
+  background: rgba(0,0,0,.6); border-radius: 12px; text-align: center; max-width: 85vw; }
+.center-msg.error { background: rgba(127, 29, 29, .85); }
+.controls { flex: 0 0 auto; padding: 12px 16px max(14px, env(safe-area-inset-bottom));
+  display: flex; flex-direction: column; align-items: center; gap: 8px; background: #0b0d10; }
+.status { margin: 0; min-height: 1.2em; font-size: 14px; opacity: .9; text-align: center; }
+.note { margin: 0; font-size: 12px; opacity: .7; text-align: center; max-width: 420px; }
+.btn { border: 0; border-radius: 999px; font-size: 17px; font-weight: 600; cursor: pointer;
+  padding: 13px 28px; display: inline-flex; align-items: center; gap: 10px; }
+.btn:disabled { opacity: .5; cursor: default; }
+.start { background: #22c55e; color: #052e16; }
+.end { background: #ef4444; color: #fff; }
+.mic { width: 12px; height: 18px; border-radius: 6px; background: currentColor; display: inline-block; }
+.test { display: flex; flex-direction: column; gap: 6px; align-items: center; font-size: 13px; }
+.test audio { width: min(90vw, 420px); }
+/* Inside an iframe on another website: no page title, tighter controls */
+.embedded .title { display: none; }
+.embedded .note { display: none; }
+.embedded .controls { padding: 8px 10px 10px; }
