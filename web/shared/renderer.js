@@ -9,6 +9,11 @@
  *   r.start();
  *   r.useAudioContext(ctx);  r.attachStream(mediaStream)   // or r.attachElement(audioEl)
  *   r.setCallActive(true);                                 // listening loop between replies
+ *
+ * Motion (options.motion):
+ *   "speech" (default) - the video stays still on its first frame until the voice starts, plays while the
+ *                        voice is heard, and pauses when the voice stops. Nothing moves before the call.
+ *   "always"           - the idle loop plays all the time, and the listening loop plays between replies.
  */
 (function () {
   "use strict";
@@ -20,6 +25,7 @@
   var LOOP_XFADE_MS = 300;
   var LISTEN_AFTER_MS = 800;
   var HANGOVER_MS = 150;
+  var STILL_AFTER_MS = 450;   // "speech" motion: pause the video this long after the voice stops
 
   function loadImage(src) {
     return new Promise(function (resolve, reject) {
@@ -74,6 +80,8 @@
     this.focusY = options.focusY != null ? options.focusY : 0.42; // keep the face a little above centre
     this.maxDpr = options.maxDpr || 2;
     this.onStateChange = options.onStateChange || null;
+    this.motion = options.motion === "always" ? "always" : "speech";
+    this._moving = false;
     this.m = null;
     this.running = false;
     this.audioCtx = null;
@@ -166,7 +174,7 @@
   AvatarRenderer.prototype.start = function () {
     if (!this.m || this.running) return;
     this.running = true;
-    this._playVideos();
+    if (this.motion === "always") this._playVideos();
     requestAnimationFrame(this._loop);
   };
 
@@ -179,7 +187,31 @@
   };
 
   /** Call from a tap/click handler on phones so videos and audio may start. */
-  AvatarRenderer.prototype.unlock = function () { this._playVideos(); };
+  AvatarRenderer.prototype.unlock = function () {
+    if (this.motion === "always") return this._playVideos();
+    // "speech" motion: a play() inside the tap lets the page start the video later, when the voice begins
+    // (needed on iPhones in Low Power Mode). Pause straight away unless the voice has already started.
+    var self = this;
+    ["idle", "listen"].forEach(function (k) {
+      var v = self.loops[k].video;
+      if (!v.paused) return;
+      var p = v.play();
+      var settle = function () { if (!(k === "idle" && self._moving)) v.pause(); };
+      if (p && p.then) p.then(settle, function () { /* not allowed yet */ }); else settle();
+    });
+  };
+
+  AvatarRenderer.prototype._setMoving = function (moving) {
+    if (moving === this._moving) return;
+    this._moving = moving;
+    var v = this.loops.idle.video;
+    if (moving) {
+      var p = v.play();
+      if (p && p.catch) p.catch(function () { /* retried on the next user gesture */ });
+    } else {
+      v.pause();
+    }
+  };
 
   AvatarRenderer.prototype.stop = function () { this.running = false; };
 
@@ -301,8 +333,10 @@
     var a = this._analyse(ts);
     this.speaking = a.speaking;
 
-    // Which loop: idle while talking or outside a call, listening between replies
-    var wantMode = this.callActive && !a.speaking && ts - this.lastVoiceAt > LISTEN_AFTER_MS ? "listen" : "idle";
+    // Which loop: idle while talking or outside a call, listening between replies ("always" motion only)
+    var wantMode = this.motion === "always" && this.callActive && !a.speaking && ts - this.lastVoiceAt > LISTEN_AFTER_MS
+      ? "listen" : "idle";
+    if (this.motion === "speech") this._setMoving(a.speaking || ts - this.lastVoiceAt < STILL_AFTER_MS);
     if (wantMode !== this.mode) {
       this.modeFrom = this.mode;
       this.mode = wantMode;

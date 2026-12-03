@@ -67,12 +67,28 @@
       s.async = true;
       Object.keys(widget.attrs || {}).forEach(function (k) { s.setAttribute(k, widget.attrs[k]); });
       s.setAttribute("data-dograh-context", JSON.stringify(context));
-      s.onerror = function () { reject(new Error("The voice agent could not be loaded. Check your connection.")); };
+      var host = "";
+      try { host = new URL(widget.src, location.href).host; } catch (e) { /* invalid URL */ }
+      var loaded = false;
+      s.onload = function () { loaded = true; };
+      s.onerror = function () {
+        console.error("[OctaveBroadcast] Failed to load the Dograh widget from", widget.src);
+        reject(new Error("The voice agent could not be loaded from " + host + ". Check your connection."));
+      };
       document.body.appendChild(s);
       var started = Date.now();
       (function wait() {
         if (window.DograhWidget) return resolve(window.DograhWidget);
-        if (Date.now() - started > 20000) return reject(new Error("The voice agent took too long to load."));
+        var waited = Date.now() - started;
+        if (loaded && waited > 2000) {
+          // The file arrived but did not define the widget API: wrong URL or not Dograh's widget script
+          console.error("[OctaveBroadcast] Loaded", widget.src, "but window.DograhWidget is missing");
+          return reject(new Error("The voice agent script from " + host + " isn't Dograh's widget. Check the embed code."));
+        }
+        if (waited > 30000) {
+          console.error("[OctaveBroadcast] No response from", widget.src);
+          return reject(new Error("The voice agent server (" + host + ") didn't respond. Please try again."));
+        }
         setTimeout(wait, 150);
       })();
     });
@@ -194,7 +210,7 @@
 
     if (!info.avatar_ready) return fail("This avatar is still being prepared. Please try again a little later.");
     try {
-      state.renderer = new window.AvatarRenderer($("avatar"));
+      state.renderer = new window.AvatarRenderer($("avatar"), { motion: params.get("motion") === "always" ? "always" : "speech" });
       await state.renderer.load(info.manifest_url);
       state.renderer.start();
     } catch (e) {
