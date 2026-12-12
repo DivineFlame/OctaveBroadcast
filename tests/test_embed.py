@@ -32,11 +32,18 @@ def test_loader_without_script_wrapper(app_env):
     assert src.startswith("https://dograh.example.com/embed/dograh-widget.js?token=emb_TEST123")
 
 
-def test_localhost_widget_rejected_with_fix(app_env):
+def test_localhost_widget_switched_to_public_dograh_address(app_env):
+    # Self-hosted Dograh without UI_APP_URL: the widget is served from the apiEndpoint host too
+    src, _ = parse_embed_snippet(LOADER % "http://localhost:3010")
+    assert src.startswith("https://voice.octaveaiautomation.com/embed/dograh-widget.js?token=emb_TEST123")
+
+
+def test_localhost_widget_without_public_api_rejected(app_env):
+    snippet = (LOADER % "http://localhost:3010").replace("apiEndpoint=https://voice.octaveaiautomation.com",
+                                                         "apiEndpoint=http://localhost:8000")
     with pytest.raises(EmbedError) as err:
-        parse_embed_snippet(LOADER % "http://localhost:3010")
-    msg = str(err.value)
-    assert "UI_APP_URL" in msg and "replace 'http://localhost:3010' with 'https://voice.octaveaiautomation.com'" in msg
+        parse_embed_snippet(snippet)
+    assert "UI_APP_URL" in str(err.value)
 
 
 def test_plain_script_tag_and_garbage(app_env):

@@ -75,8 +75,24 @@ def parse_embed_snippet(snippet: str) -> tuple[str, dict[str, str]]:
         attrs = {m.group("name").lower(): m.group("value") for m in _LOADER_ATTR.finditer(code)}
         attrs = {k: v for k, v in attrs.items() if k not in _SKIP and _ALLOWED_ATTR.match(k)}
 
+    src = _fix_local_widget_host(src)
     validate_widget_src(src)
     return src, attrs
+
+
+def _fix_local_widget_host(src: str) -> str:
+    """Self-hosted Dograh with UI_APP_URL unset writes http://localhost:3010 into the embed code. On a single-host
+    install the widget file is also served from the public API address in the same code (apiEndpoint), so use that."""
+    parsed = urlparse(src)
+    if (parsed.hostname or "").lower() not in _LOCAL_HOSTS:
+        return src
+    if (urlparse(get_settings().public_base_url).hostname or "").lower() in _LOCAL_HOSTS:
+        return src  # local development: keep it
+    api = (parse_qs(parsed.query).get("apiEndpoint") or [""])[0]
+    api_parsed = urlparse(api)
+    if api_parsed.scheme != "https" or not api_parsed.hostname or api_parsed.hostname.lower() in _LOCAL_HOSTS:
+        return src  # nothing safe to switch to; validation explains the problem
+    return parsed._replace(scheme="https", netloc=api_parsed.netloc).geturl()
 
 
 def validate_widget_src(src: str) -> None:
