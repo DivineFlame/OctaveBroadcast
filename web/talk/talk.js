@@ -99,7 +99,7 @@
     W.onStatusChange(function (status, text) {
       if (status === "connecting") setStatus("Connecting…");
       else if (status === "connected") setStatus("Connected. You can talk any time.");
-      else if (status === "failed") setStatus(text || "Could not connect. Please try again.");
+      else if (status === "failed") failedToConnect(text || "Could not connect. Please try again.");
     });
     W.onCallConnected(function (p) {
       state.connected = true;
@@ -115,11 +115,20 @@
     W.onCallEnd(function () { finish(null); });
     W.onError(function (err) {
       console.error("[Dograh]", err);
-      setStatus((err && err.message) || "The voice agent reported an error.");
+      var msg = (err && err.message) || "The voice agent reported an error.";
+      if (!state.connected && !state.ended) failedToConnect(msg); else setStatus(msg);
     });
   }
 
-  function finish(seconds) {
+  // The call never connected (e.g. microphone blocked): go back to the Start button, keeping the reason
+  function failedToConnect(message) {
+    if (state.connected || state.ended) { setStatus(message); return; }
+    try { if (state.widget) state.widget.end(); } catch (e) { /* ignore */ }
+    finish(null, message);
+  }
+
+  function finish(seconds, message) {
+    var already = state.ended;
     if (!state.ended) {
       state.ended = true;
       var extra = {};
@@ -133,8 +142,9 @@
     show("end", false);
     show("start", true);
     $("start").disabled = false;
-    $("start-label").textContent = "Start again";
-    setStatus(state.connected ? "Thanks for talking with me." : "The call ended.");
+    $("start-label").textContent = state.connected ? "Start again" : "Try again";
+    // A late "call ended" event must not replace a more useful message already shown
+    if (message || !already) setStatus(message || (state.connected ? "Thanks for talking with me." : "The call ended."));
   }
 
   function onStart() {
@@ -202,14 +212,62 @@
   // black bars; on tall screens (phones), fill the box and crop the sides, keeping the face centred.
   function fitAvatar() {
     var canvas = $("avatar");
-    var m = state.renderer && state.renderer.m;
+    var r = state.renderer, m = r && r.m;
     if (!m || document.documentElement.classList.contains("size-full")) return;
-    var view = canvas.parentElement;
-    var w = view.clientWidth * 2 / 3, h = view.clientHeight * 2 / 3;
-    var ar = m.frame.w / m.frame.h;
-    if (w / h > ar) w = h * ar;           // box wider than the video: no side bars
+    var cell = canvas.parentElement;
+    var w = cell.clientWidth, h = cell.clientHeight;
+    if (!r.centerFace) {
+      // Whole video: match its shape so there are no black bars
+      var ar = m.frame.w / m.frame.h;
+      if (w / h > ar) w = h * ar; else h = w / ar;
+    }
     canvas.style.width = Math.round(w) + "px";
     canvas.style.height = Math.round(h) + "px";
+  }
+
+  // ------------------------------------------------------------------ ads around the avatar
+
+  function setupAds(ads) {
+    if (embedded || !ads || !ads.items || !ads.items.length) return;
+    var every = Math.max(3, ads.rotate_seconds || 8) * 1000;
+    ["top", "bottom", "left", "right"].forEach(function (side) {
+      var items = ads.items.filter(function (a) { return a.side === side; });
+      var slot = document.querySelector('.ad[data-side="' + side + '"]');
+      if (!slot || !items.length) return;
+      var nodes = items.map(function (a, i) {
+        var img = document.createElement("img");
+        img.src = a.src;
+        img.alt = "Advertisement";
+        img.decoding = "async";
+        if (i === 0) img.className = "on";
+        var holder;
+        if (a.link) {
+          holder = document.createElement("a");
+          holder.href = "/go/ad/" + encodeURIComponent(a.id);
+          holder.target = "_blank";
+          holder.rel = "noopener sponsored";
+        } else {
+          holder = document.createElement("div");
+          holder.className = "slide";
+        }
+        holder.style.pointerEvents = i === 0 ? "auto" : "none";
+        holder.appendChild(img);
+        slot.appendChild(holder);
+        return { holder: holder, img: img };
+      });
+      if (nodes.length < 2) return;
+      var cur = 0;
+      setInterval(function () {
+        if (document.hidden) return;
+        var next = (cur + 1) % nodes.length;
+        nodes[cur].img.classList.remove("on");
+        nodes[cur].holder.style.pointerEvents = "none";
+        nodes[next].img.classList.add("on");
+        nodes[next].holder.style.pointerEvents = "auto";
+        cur = next;
+      }, every);
+    });
+    fitAvatar();
   }
 
   async function init() {
@@ -222,12 +280,14 @@
     document.title = info.title;
     $("title").textContent = info.title;
     if (info.available === false) return fail(info.message || "This broadcast isn't available right now.");
+    setupAds(info.ads);
 
     if (!info.avatar_ready) return fail("This avatar is still being prepared. Please try again a little later.");
     try {
       state.renderer = new window.AvatarRenderer($("avatar"), {
         motion: params.get("motion") === "always" ? "always" : "speech",
         headMotion: params.get("headmotion") !== "0",
+        centerFace: params.get("frame") !== "full",
       });
       $("start-label").textContent = "Getting ready…";
       await state.renderer.load(info.manifest_url, function (f) {

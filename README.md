@@ -39,7 +39,10 @@ Guides: [DEPLOY_DOKPLOY.md](DEPLOY_DOKPLOY.md) (production) · [DOGRAH_SETUP.md]
 7. **Script and knowledge base:** paste a play's script and FAQ; the app splits the script into numbered segments,
    checks them against the pause-answer-resume rules, and generates the Dograh prompts, `faq.txt` and a complete
    Dograh workflow. With `DOGRAH_API_KEY` set it creates and updates the agent in Dograh directly.
-8. **Team and data:** several admin accounts; optional deletion of original videos after processing; optional
+8. **Ads around the avatar:** per play, upload images or GIFs for the top, bottom, left and right of the talk page.
+   Any size is fitted automatically (no cropping; animated GIFs stay animated), several ads on one side take turns,
+   an optional link counts clicks. Phones show the top and bottom ads; embedded players show none.
+9. **Team and data:** several admin accounts; optional deletion of original videos after processing; optional
    automatic deletion of old viewing records.
 
 ## Project layout

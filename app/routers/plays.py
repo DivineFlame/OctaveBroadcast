@@ -176,6 +176,8 @@ def delete_play(play_id: str, user: User = Depends(current_user), db: Session = 
         raise HTTPException(status_code=404, detail="Play not found")
     db.delete(play)
     db.commit()
+    from .ads import remove_play_ads
+    remove_play_ads(play_id)
     return {"ok": True}
 
 

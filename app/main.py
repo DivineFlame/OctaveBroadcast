@@ -16,7 +16,7 @@ from .config import get_settings
 from .db import get_db, get_engine, init_db, session_scope
 from .maintenance import run_periodically
 from .models import Play
-from .routers import auth, avatars, plays, runs, scripts, users, workspaces
+from .routers import ads, auth, avatars, plays, runs, scripts, users, workspaces
 from .security import ensure_admin_user
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -65,6 +65,8 @@ def create_app() -> FastAPI:
     app.include_router(avatars.router)
     app.include_router(plays.router)
     app.include_router(scripts.router)
+    app.include_router(ads.router)
+    app.include_router(ads.public_router)
     app.include_router(users.router)
     app.include_router(workspaces.router)
     app.include_router(runs.admin_router)
@@ -111,6 +113,7 @@ def create_app() -> FastAPI:
 
     app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
     app.mount("/media/avatars", StaticFiles(directory=settings.avatars_dir, check_dir=False), name="avatars")
+    app.mount("/media/ads", StaticFiles(directory=settings.ads_dir, check_dir=False), name="ads")
     return app
 
 

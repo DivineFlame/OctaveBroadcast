@@ -13,9 +13,17 @@
 </head>
 <body>
   <main class="stage">
-    <div class="view"><canvas id="avatar" aria-label="AI avatar video"></canvas></div>
-    <div class="badge">AI avatar</div>
-    <h1 id="title" class="title"></h1>
+    <header class="head">
+      <div class="badge">AI avatar</div>
+      <h1 id="title" class="title"></h1>
+    </header>
+    <div class="view">
+      <aside class="ad ad-top" data-side="top" aria-label="Advertisement"></aside>
+      <aside class="ad ad-left" data-side="left" aria-label="Advertisement"></aside>
+      <div class="avatar-cell"><canvas id="avatar" aria-label="AI avatar video"></canvas></div>
+      <aside class="ad ad-right" data-side="right" aria-label="Advertisement"></aside>
+      <aside class="ad ad-bottom" data-side="bottom" aria-label="Advertisement"></aside>
+    </div>
 
     <div id="loading" class="center-msg">Loading…</div>
     <div id="error" class="center-msg error" hidden></div>

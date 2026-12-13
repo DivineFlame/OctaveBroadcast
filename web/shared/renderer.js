@@ -119,6 +119,8 @@
     this.ctx = canvas.getContext("2d", { alpha: false });
     this.fit = options.fit || "cover";
     this.focusY = options.focusY != null ? options.focusY : 0.42; // keep the face a little above centre
+    // Frame the picture around the face (head and shoulders, face centred) instead of showing the whole video
+    this.centerFace = options.centerFace !== false;
     this.maxDpr = options.maxDpr || 2;
     this.onStateChange = options.onStateChange || null;
     this.motion = options.motion === "always" ? "always" : "speech";
@@ -224,6 +226,7 @@
     // Closed-mouth reference used when speech pauses
     this.openS = this.openQ[1];
     this.widthS = this.widthQ[10];
+    this.face = this._faceBox();
     this._resize();
     return this;
   };
@@ -436,9 +439,40 @@
     }
   };
 
+  /** Where the face is in the video: eye centre and eye-to-chin height (median over the speaking loop). */
+  AvatarRenderer.prototype._faceBox = function () {
+    var ms = this.loops.talk.info.m || [];
+    if (!ms.length) return null;
+    var p = this.m.patch, chinY = p.y0 + p.h;     // canonical: eyes centred at (0, 0), chin near the patch bottom
+    var ex = [], ey = [], hs = [];
+    for (var i = 0; i < ms.length; i += 3) {
+      var t = ms[i];
+      var eX = t[4], eY = t[5];                    // canonical (0,0) -> frame
+      var cX = t[2] * chinY + t[4], cY = t[3] * chinY + t[5];
+      ex.push(eX); ey.push(eY); hs.push(Math.hypot(cX - eX, cY - eY));
+    }
+    var med = function (a) { a = a.slice().sort(function (x, y) { return x - y; }); return a[a.length >> 1]; };
+    return { x: med(ex), y: med(ey), h: med(hs) };
+  };
+
   AvatarRenderer.prototype._view = function () {
     var cw = this.canvas.width, ch = this.canvas.height;
     var fw = this.m.frame.w, fh = this.m.frame.h;
+    if (this.centerFace && this.face && this.face.h > 1) {
+      // Head-and-shoulders crop with the canvas's shape: eyes 38% from the top, face centred left-right
+      var f = this.face, aspect = cw / ch;
+      var cropH = Math.max(f.h * 3.6, fh * 0.5);   // never zoom in so far that the video looks soft
+      var cropW = cropH * aspect;
+      // Keep the face centred: the crop may not run past the side nearest the face
+      var maxW = 2 * Math.min(f.x, fw - f.x);
+      if (cropW > maxW) { cropW = maxW; cropH = cropW / aspect; }
+      if (cropH > fh) { cropH = fh; cropW = cropH * aspect; }
+      if (cropW > fw) { cropW = fw; cropH = cropW / aspect; }
+      var cx0 = Math.max(0, Math.min(fw - cropW, f.x - cropW / 2));
+      var cy0 = Math.max(0, Math.min(fh - cropH, f.y - 0.38 * cropH));
+      var sc = cw / cropW;
+      return { s: sc, ox: -cx0 * sc, oy: -cy0 * sc, fw: fw, fh: fh, crop: true };
+    }
     // Fill the screen (crop) unless the screen is much wider than the video, where cropping would cut the face
     var contain = this.fit === "contain" || (cw / ch) / (fw / fh) > 1.4;
     var s = contain ? Math.min(cw / fw, ch / fh) : Math.max(cw / fw, ch / fh);
@@ -496,9 +530,9 @@
     var rad = rollDeg * Math.PI / 180;
     var cs = Math.cos(rad), sn = Math.sin(rad);
     // Pivot at the neck (lower middle of the picture); zoom in slightly so edges never show
-    var px = v.ox + v.fw * v.s * 0.5, py = v.oy + v.fh * v.s * 0.85;
+    var px = this.canvas.width * 0.5, py = this.canvas.height * 0.9;
     var z = 1 + 0.012 * h.amount;
-    var dy = dip / NOD_DEG * LIFT * v.fh * v.s;
+    var dy = dip / NOD_DEG * LIFT * this.canvas.height * 1.6;
     var a = z * cs, b = z * sn, c = -z * sn, d = z * cs;
     var e = px - a * px - c * py;
     var f = py - b * px - d * py + dy;

@@ -96,3 +96,14 @@ a.btn { text-decoration: none; }
 a.btn.secondary { background: #e5e7eb; color: var(--ink); }
 .card.sticky { position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow: auto; }
 @media (max-width: 1000px) { .card.sticky { position: static; max-height: none; } }
+.ad-side { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 12px; }
+.ad-side h3 { margin: 0 0 4px; font-size: 15px; }
+.ad-row { display: flex; gap: 12px; align-items: center; padding: 8px 0; border-bottom: 1px dashed var(--line); flex-wrap: wrap; }
+.ad-row.off { opacity: .55; }
+.ad-thumb { background: #111; border-radius: 6px; object-fit: contain; }
+.ad-thumb.top, .ad-thumb.bottom { width: 240px; height: 30px; }
+.ad-thumb.left, .ad-thumb.right { width: 40px; height: 120px; }
+.ad-meta { flex: 1; min-width: 220px; display: flex; flex-direction: column; gap: 4px; }
+.ad-meta .row input { flex: 1; }
+.ad-actions { display: flex; gap: 6px; }
+.ad-actions button { padding: 5px 10px; }

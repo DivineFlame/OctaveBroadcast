@@ -64,6 +64,11 @@ class Settings:
         return self.data_dir / "avatars"
 
     @property
+    def ads_dir(self) -> Path:
+        """Ad images shown around the avatar, served at /media/ads/<play id>/<file>"""
+        return self.data_dir / "ads"
+
+    @property
     def private_dir(self) -> Path:
         """Private per-avatar files (voice sample), only served to signed-in admins."""
         return self.data_dir / "private"
@@ -80,6 +85,7 @@ def get_settings() -> Settings:
         _settings.uploads_dir.mkdir(parents=True, exist_ok=True)
         _settings.avatars_dir.mkdir(parents=True, exist_ok=True)
         _settings.private_dir.mkdir(parents=True, exist_ok=True)
+        _settings.ads_dir.mkdir(parents=True, exist_ok=True)
     return _settings
 
 

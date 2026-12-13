@@ -455,10 +455,89 @@
     var page = h("div", null, h("p", null, h("a", { href: "#/plays", text: "← All plays" })),
       h("h1", { text: isNew ? "New play" : p.name }), form);
     if (!isNew) page.appendChild(scriptCard(p));
+    if (!isNew) page.appendChild(adsCard(p));
     if (!isNew) page.appendChild(linkCard(p));
     if (!isNew) page.appendChild(embedCard(p));
     if (!isNew) page.appendChild(webhookCard());
     mount(page);
+  }
+
+  // ------------------------------------------------------------------ ads around the avatar
+
+  var SIDE_INFO = {
+    top: { label: "Top", hint: "Wide banner. Best: 1600 × 200 (8:1), e.g. 728 × 90 or 970 × 90." },
+    bottom: { label: "Bottom", hint: "Wide banner. Best: 1600 × 200 (8:1), e.g. 728 × 90 or 970 × 90." },
+    left: { label: "Left", hint: "Tall banner. Best: 400 × 1200 (1:3), e.g. 160 × 600. Not shown on phones." },
+    right: { label: "Right", hint: "Tall banner. Best: 400 × 1200 (1:3), e.g. 160 × 600. Not shown on phones." },
+  };
+
+  function adsCard(p) {
+    var wrap = h("div", { class: "card" });
+    var data = null;
+    function load() {
+      api("GET", "/api/plays/" + p.id + "/ads").then(function (d) { data = d; render(); })
+        .catch(function (e) { wrap.replaceChildren(h("p", { class: "hint", text: e.message })); });
+    }
+    function act(promise) {
+      return promise.then(function (d) { data = d; render(); }).catch(function (e) { toast(e.message, true); });
+    }
+    function sideBlock(side) {
+      var info = SIDE_INFO[side];
+      var ads = data.ads.filter(function (a) { return a.side === side; });
+      var file = h("input", { type: "file", accept: "image/png,image/jpeg,image/webp,image/gif", style: "max-width:220px" });
+      var link = h("input", { type: "text", placeholder: "Link (optional), e.g. https://example.com/offer", style: "flex:1;min-width:180px" });
+      var upBtn = h("button", { type: "button", text: "Upload", onclick: function () {
+        if (!file.files[0]) return toast("Choose an image or GIF first", true);
+        var fd = new FormData();
+        fd.append("side", side); fd.append("link_url", link.value); fd.append("file", file.files[0]);
+        upBtn.disabled = true; upBtn.textContent = "Uploading…";
+        act(api("POST", "/api/plays/" + p.id + "/ads", fd)).then(function () { toast("Ad added"); });
+      } });
+      var list = h("div", { class: "ad-list" }, ads.length ? ads.map(function (a, i) {
+        var linkIn = h("input", { type: "text", value: a.link_url, placeholder: "No link", class: "ad-link" });
+        return h("div", { class: "ad-row" + (a.active ? "" : " off") },
+          h("img", { src: a.src, alt: "", class: "ad-thumb " + side }),
+          h("div", { class: "ad-meta" },
+            h("div", { class: "hint", text: (a.original_name || "image") + (a.animated ? " · animated" : "") + " · " +
+              Math.round(a.bytes / 1024) + " KB · " + a.clicks + " click" + (a.clicks === 1 ? "" : "s") }),
+            h("div", { class: "row" }, linkIn,
+              h("button", { type: "button", class: "secondary", text: "Save link", onclick: function () {
+                act(api("PATCH", "/api/plays/" + p.id + "/ads/" + a.id, { link_url: linkIn.value })).then(function () { toast("Saved"); });
+              } }))),
+          h("div", { class: "ad-actions" },
+            h("button", { type: "button", class: "secondary", text: "↑", title: "Show earlier", disabled: i === 0, onclick: function () {
+              act(api("POST", "/api/plays/" + p.id + "/ads/" + a.id + "/move", { direction: "up" }));
+            } }),
+            h("button", { type: "button", class: "secondary", text: "↓", title: "Show later", disabled: i === ads.length - 1, onclick: function () {
+              act(api("POST", "/api/plays/" + p.id + "/ads/" + a.id + "/move", { direction: "down" }));
+            } }),
+            h("button", { type: "button", class: "secondary", text: a.active ? "Hide" : "Show", onclick: function () {
+              act(api("PATCH", "/api/plays/" + p.id + "/ads/" + a.id, { active: !a.active }));
+            } }),
+            h("button", { type: "button", class: "danger", text: "Delete", onclick: function () {
+              if (confirm("Delete this ad?")) act(api("DELETE", "/api/plays/" + p.id + "/ads/" + a.id));
+            } })));
+      }) : h("p", { class: "hint", text: "No ads on this side." }));
+      return h("div", { class: "ad-side" },
+        h("h3", { text: info.label + (ads.length ? " (" + ads.length + ")" : "") }),
+        h("p", { class: "hint", text: info.hint + " Any size works: it is fitted automatically without cropping." }),
+        list,
+        ads.length < data.max_per_side ? h("div", { class: "row", style: "margin-top:8px" }, file, link, upBtn) : null);
+    }
+    function render() {
+      var secs = h("input", { type: "number", min: "3", max: "120", value: String(data.rotate_seconds), style: "width:90px" });
+      wrap.replaceChildren(
+        h("h2", { text: "Ads around the avatar" }),
+        h("p", { class: "hint", text: "Images or GIFs shown on the four sides of the talk page, around the avatar. Phones show the top and bottom ads only. When a side has several ads they take turns." }),
+        h("div", { class: "row" }, h("label", { text: "Change ads every", style: "margin:0" }), secs, h("span", { text: "seconds" }),
+          h("button", { type: "button", class: "secondary", text: "Save", onclick: function () {
+            act(api("PUT", "/api/plays/" + p.id + "/ads/settings", { rotate_seconds: parseInt(secs.value, 10) || 8 })).then(function () { toast("Saved"); });
+          } })));
+      add(wrap, ["top", "bottom", "left", "right"].map(sideBlock));
+    }
+    wrap.appendChild(h("p", { class: "hint", text: "Loading ads…" }));
+    load();
+    return wrap;
   }
 
   function scriptCard(p) {

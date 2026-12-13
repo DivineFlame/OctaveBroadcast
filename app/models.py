@@ -96,6 +96,8 @@ class Play(Base):
     # Websites allowed to embed this play in an iframe (one origin per line, e.g. https://www.example.com)
     embed_origins: Mapped[str] = mapped_column(Text, default="")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Ads around the avatar: seconds before the next ad on the same side
+    ad_rotate_seconds: Mapped[int] = mapped_column(Integer, default=8, server_default="8")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
@@ -104,6 +106,31 @@ class Play(Base):
     runs: Mapped[list["Run"]] = relationship(back_populates="play", cascade="all, delete-orphan")
     script: Mapped["PlayScript | None"] = relationship(back_populates="play", cascade="all, delete-orphan",
                                                        uselist=False)
+    ads: Mapped[list["PlayAd"]] = relationship(back_populates="play", cascade="all, delete-orphan",
+                                               order_by="PlayAd.sort_order")
+
+
+class PlayAd(Base):
+    """An image or GIF shown beside the avatar on one side of the talk page."""
+
+    __tablename__ = "play_ads"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    play_id: Mapped[str] = mapped_column(ForeignKey("plays.id", ondelete="CASCADE"), index=True)
+    side: Mapped[str] = mapped_column(String(10))                   # top | bottom | left | right
+    filename: Mapped[str] = mapped_column(String(100))              # under ads_dir/<play_id>/
+    original_name: Mapped[str] = mapped_column(String(255), default="")
+    width: Mapped[int] = mapped_column(Integer, default=0)
+    height: Mapped[int] = mapped_column(Integer, default=0)
+    animated: Mapped[bool] = mapped_column(Boolean, default=False)
+    bytes: Mapped[int] = mapped_column(Integer, default=0)
+    link_url: Mapped[str] = mapped_column(String(500), default="")
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    clicks: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    play: Mapped[Play] = relationship(back_populates="ads")
 
 
 class PlayScript(Base):
