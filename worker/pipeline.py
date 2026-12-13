@@ -307,6 +307,46 @@ def best_window(an: Analysis, length: int, motion_weight: float,
     return best
 
 
+def talk_window(an: Analysis, length: int) -> tuple[int, int] | None:
+    """The loop played while the avatar speaks: natural head movement, mouth mostly closed underneath.
+
+    Head movement is aimed at the livelier end of the video (the 70th percentile of window averages), not the
+    most extreme, so nods and tilts look like conversation rather than restlessness. A mostly closed mouth matters
+    because the jaw below the mouth image comes from this loop.
+    """
+    n = an.n
+    length = min(length, n)
+    if length < an.fps * 2:
+        return None
+    talk_open = np.nanmedian(an.open[an.valid]) if an.valid.any() else 1.0
+    open_n = np.where(an.valid, an.open / max(talk_open, 1e-6), np.nan)
+    motion = np.where(an.valid, an.motion * 40.0, np.nan)
+    yaw = np.where(an.valid, np.abs(an.yaw), np.nan)
+    step = max(1, an.fps // 5)
+    windows = []
+    for s in range(0, n - length + 1, step):
+        e = s + length
+        if np.isnan(open_n[s:e]).mean() > 0.1:
+            continue
+        m = float(np.nanmean(motion[s:e]))
+        jerk = float(np.nanpercentile(motion[s:e], 95))
+        windows.append((s, e, m, jerk, float(np.nanmean(open_n[s:e])), float(np.nanstd(open_n[s:e])),
+                        float(np.nanmean(yaw[s:e]))))
+    if not windows:
+        return None
+    target = float(np.percentile([w[2] for w in windows], 70))
+    jerk_cap = float(np.percentile([w[3] for w in windows], 90))
+    best, best_score = None, math.inf
+    for s, e, m, jerk, o_mean, o_std, y in windows:
+        score = (o_mean + 2.0 * o_std
+                 + 3.0 * abs(m - target) / max(target, 1e-3)
+                 + (2.0 if jerk > jerk_cap else 0.0)
+                 + 0.05 * max(y - 12.0, 0.0))     # turned well away from the camera
+        if score < best_score:
+            best, best_score = (s, e), score
+    return best
+
+
 def loop_transforms(an: Analysis, s: int, e: int, anchors: np.ndarray) -> list[np.ndarray]:
     mats: list[np.ndarray | None] = []
     for i in range(s, e):
@@ -463,6 +503,7 @@ class BuildResult:
     pack_bytes: int
     idle_window: tuple[float, float]
     listen_window: tuple[float, float]
+    talk_window: tuple[float, float]
     valid_ratio: float
     voice_sample: bool
 
@@ -506,7 +547,7 @@ def build_avatar_pack(src: Path, pack_dir: Path, private_dir: Path, opts: Option
                 "Your face wasn't found clearly in enough of the video. Face the camera with even lighting."
             )
 
-        report(57, "Choosing the idle and listening loops")
+        report(57, "Choosing the idle, listening and speaking loops")
         loop_len = int(opts.loop_seconds * opts.fps)
         idle = _window_from_range(an, opts.idle_range, "idle") if opts.idle_range else best_window(an, loop_len, 3.0)
         if idle is None:
@@ -515,6 +556,7 @@ def build_avatar_pack(src: Path, pack_dir: Path, private_dir: Path, opts: Option
             listen = _window_from_range(an, opts.listen_range, "listening")
         else:
             listen = best_window(an, loop_len, 1.0, exclude=idle) or idle
+        talk = talk_window(an, int(8.0 * opts.fps)) or idle
 
         anchors = canonical_anchors(an)
         geo = patch_geometry(an, anchors)
@@ -524,10 +566,12 @@ def build_avatar_pack(src: Path, pack_dir: Path, private_dir: Path, opts: Option
         listen_order = ping_pong(list(range(*listen)))
         idle_m = loop_transforms(an, *idle, anchors)
         listen_m = loop_transforms(an, *listen, anchors)
+        talk_order = ping_pong(list(range(*talk)))
+        talk_m = loop_transforms(an, *talk, anchors)
 
         # Pass 2: read the frames we need
         report(62, "Cutting your mouth images and loops")
-        need_loop = set(range(*idle)) | set(range(*listen))
+        need_loop = set(range(*idle)) | set(range(*listen)) | set(range(*talk))
         need_patch = set(picked)
         loop_jpegs: dict[int, bytes] = {}
         patches: dict[int, np.ndarray] = {}
@@ -582,6 +626,7 @@ def build_avatar_pack(src: Path, pack_dir: Path, private_dir: Path, opts: Option
         # Higher quality than the default so the face around the mouth isn't blurrier than the mouth images
         encode_frames(frames_for(idle_order), w, h, opts.fps, stage / "idle.mp4", crf=20)
         encode_frames(frames_for(listen_order), w, h, opts.fps, stage / "listen.mp4", crf=20)
+        encode_frames(frames_for(talk_order), w, h, opts.fps, stage / "talk.mp4", crf=20)
         poster = cv2.imdecode(np.frombuffer(loop_jpegs[idle[0]], dtype=np.uint8), cv2.IMREAD_COLOR)
         cv2.imwrite(str(stage / "poster.jpg"), poster, [cv2.IMWRITE_JPEG_QUALITY, 88])
 
@@ -592,8 +637,9 @@ def build_avatar_pack(src: Path, pack_dir: Path, private_dir: Path, opts: Option
 
         idle_seq = [canon_to_frame(idle_m[k - idle[0]]) for k in idle_order]
         listen_seq = [canon_to_frame(listen_m[k - listen[0]]) for k in listen_order]
+        talk_seq = [canon_to_frame(talk_m[k - talk[0]]) for k in talk_order]
 
-        talk = an.valid & ~np.isnan(an.open)
+        mouth_ok = an.valid & ~np.isnan(an.open)
         q = np.linspace(0, 100, 21)
         manifest = {
             "version": 1,
@@ -608,12 +654,14 @@ def build_avatar_pack(src: Path, pack_dir: Path, private_dir: Path, opts: Option
                 for (s, x, y), f in zip(places, ordered)
             ],
             "stats": {
-                "open_q": [round(float(v), 4) for v in np.percentile(an.open[talk], q)],
-                "width_q": [round(float(v), 4) for v in np.percentile(an.width_m[talk], q)],
+                "open_q": [round(float(v), 4) for v in np.percentile(an.open[mouth_ok], q)],
+                "width_q": [round(float(v), 4) for v in np.percentile(an.width_m[mouth_ok], q)],
             },
             "loops": {
                 "idle": {"src": "idle.mp4", "frames": len(idle_order), "m": idle_seq},
                 "listen": {"src": "listen.mp4", "frames": len(listen_order), "m": listen_seq},
+                # Played while the avatar speaks (head movement from your own video)
+                "talk": {"src": "talk.mp4", "frames": len(talk_order), "m": talk_seq},
             },
             "poster": "poster.jpg",
         }
@@ -654,6 +702,7 @@ def build_avatar_pack(src: Path, pack_dir: Path, private_dir: Path, opts: Option
         pack_bytes=pack_bytes,
         idle_window=(idle[0] / opts.fps, idle[1] / opts.fps),
         listen_window=(listen[0] / opts.fps, listen[1] / opts.fps),
+        talk_window=(talk[0] / opts.fps, talk[1] / opts.fps),
         valid_ratio=valid_ratio,
         voice_sample=voice_ok,
     )
@@ -720,7 +769,8 @@ def process_avatar(avatar_id: str) -> None:
 
     note = (
         f"Ready: {result.patch_count} mouth images; idle loop {result.idle_window[0]:.0f}-{result.idle_window[1]:.0f}s, "
-        f"listening loop {result.listen_window[0]:.0f}-{result.listen_window[1]:.0f}s"
+        f"listening loop {result.listen_window[0]:.0f}-{result.listen_window[1]:.0f}s, "
+        f"speaking movement {result.talk_window[0]:.0f}-{result.talk_window[1]:.0f}s"
     )
     if not result.voice_sample:
         note += "; no voice sample (the video has no usable audio)"

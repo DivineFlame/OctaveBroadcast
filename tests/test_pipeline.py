@@ -43,12 +43,15 @@ def test_build_pack_from_synthetic_video(synthetic_video, tmp_path):
     assert len(manifest["items"]) == result.patch_count
     for name in manifest["sheets"]:
         assert (pack / name).exists()
-    for loop in ("idle", "listen"):
+    for loop in ("idle", "listen", "talk"):
         info = manifest["loops"][loop]
         assert len(info["m"]) == info["frames"]
         assert probe(pack / info["src"])["duration"] > 4
     # The calm stretch (40-50 s) should be chosen for the idle loop
     assert 39 <= result.idle_window[0] and result.idle_window[1] <= 51
+    # The speaking loop has more head movement than the calm idle loop and lasts about 8 s
+    assert result.talk_window != result.idle_window
+    assert abs((result.talk_window[1] - result.talk_window[0]) - 8.0) < 0.1
     assert result.voice_sample and (tmp_path / "private" / "voice_sample.wav").exists()
     # Openness statistics are increasing and cover the item values
     oq = manifest["stats"]["open_q"]

@@ -225,7 +225,10 @@
 
     if (!info.avatar_ready) return fail("This avatar is still being prepared. Please try again a little later.");
     try {
-      state.renderer = new window.AvatarRenderer($("avatar"), { motion: params.get("motion") === "always" ? "always" : "speech" });
+      state.renderer = new window.AvatarRenderer($("avatar"), {
+        motion: params.get("motion") === "always" ? "always" : "speech",
+        headMotion: params.get("headmotion") !== "0",
+      });
       $("start-label").textContent = "Getting ready…";
       await state.renderer.load(info.manifest_url, function (f) {
         var pct = Math.round(f * 100);

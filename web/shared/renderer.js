@@ -11,9 +11,13 @@
  *   r.setCallActive(true);                                 // listening loop between replies
  *
  * Motion (options.motion):
- *   "speech" (default) - the video stays still on its first frame until the voice starts, plays while the
- *                        voice is heard, and pauses when the voice stops. Nothing moves before the call.
- *   "always"           - the idle loop plays all the time, and the listening loop plays between replies.
+ *   "speech" (default) - the speaking loop (head movement from the person's own talking) stays still until
+ *                        the voice starts, plays while the voice is heard, and pauses when it stops.
+ *   "always"           - the idle loop plays all the time, the speaking loop while talking, and the
+ *                        listening loop between replies.
+ *
+ * Head motion (options.headMotion, default true): small nods on stressed words and a gentle sway while
+ * speaking, generated from the voice and added on top of the video.
  */
 (function () {
   "use strict";
@@ -29,6 +33,11 @@
   var LISTEN_AFTER_MS = 800;
   var HANGOVER_MS = 150;
   var STILL_AFTER_MS = 450;   // "speech" motion: pause the video this long after the voice stops
+  // Voice-driven head motion (degrees / fraction of the frame height)
+  var NOD_DEG = 1.3;          // a nod on a stressed word, at full loudness
+  var NOD_GAP_MS = 380;       // at most one nod this often
+  var SWAY_DEG = 0.7;         // slow side-to-side tilt while speaking
+  var LIFT = 0.006;           // how far the head dips with a nod (fraction of the frame height)
 
   function loadImage(src) {
     return new Promise(function (resolve, reject) {
@@ -113,6 +122,7 @@
     this.maxDpr = options.maxDpr || 2;
     this.onStateChange = options.onStateChange || null;
     this.motion = options.motion === "always" ? "always" : "speech";
+    this.headMotion = options.headMotion !== false;
     this._moving = false;
     this.m = null;
     this.running = false;
@@ -146,10 +156,11 @@
     this.prev = -1;
     this.curSince = 0;
     this.blendStart = 0;
-    this.mode = "idle";
+    this.mode = "talk";
     this.modeFrom = null;
     this.modeChangedAt = 0;
     this.lastTs = 0;
+    this.head = { pitch: 0, pitchV: 0, roll: 0, rollV: 0, amount: 0, lastNod: -1e9, envFast: 0, envSlow: 0 };
   };
 
   /**
@@ -161,7 +172,9 @@
     var res = await fetch(manifestUrl, { cache: "no-cache" });
     if (!res.ok) throw new Error("Avatar pack not found");
     var m = await res.json();
-    var files = [m.poster].concat(m.sheets, [m.loops.idle.src, m.loops.listen.src]).map(function (n) { return base + n; });
+    var hasTalk = !!(m.loops.talk && m.loops.talk.src);
+    var loopFiles = [m.loops.idle.src, m.loops.listen.src].concat(hasTalk ? [m.loops.talk.src] : []);
+    var files = [m.poster].concat(m.sheets, loopFiles).map(function (n) { return base + n; });
     var sizes = await Promise.all(files.map(contentLength));
     var total = sizes.reduce(function (a, b) { return a + b; }, 0);
     var got = 0;
@@ -178,6 +191,8 @@
     var sheets = await Promise.all(urls.slice(1, 1 + nSheets).map(loadImage));
     var idle = await loadVideo(urls[1 + nSheets]);
     var listen = await loadVideo(urls[2 + nSheets]);
+    // Packs made before the speaking loop existed use the idle loop while speaking
+    var talk = hasTalk ? await loadVideo(urls[3 + nSheets]) : null;
     if (onProgress) onProgress(1);
     this.m = m;
     this.sheets = sheets;
@@ -186,9 +201,11 @@
       idle: { video: idle, info: m.loops.idle, mediaTime: null },
       listen: { video: listen, info: m.loops.listen, mediaTime: null },
     };
+    this.loops.talk = talk ? { video: talk, info: m.loops.talk, mediaTime: null } : this.loops.idle;
+    this.mode = "talk";
     // Where supported, learn the exact timestamp of the frame on screen, so each mouth image is placed
     // with that frame's face position (currentTime can run a frame ahead of what is painted).
-    Object.keys(this.loops).forEach(function (k) {
+    ["idle", "listen"].concat(talk ? ["talk"] : []).forEach(function (k) {
       var loop = this.loops[k];
       var v = loop.video;
       if (typeof v.requestVideoFrameCallback !== "function") return;
@@ -230,7 +247,7 @@
 
   AvatarRenderer.prototype._playVideos = function () {
     var self = this;
-    ["idle", "listen"].forEach(function (k) {
+    this._loopKeys().forEach(function (k) {
       var p = self.loops[k].video.play();
       if (p && p.catch) p.catch(function () { /* retried on the next user gesture */ });
     });
@@ -242,19 +259,23 @@
     // "speech" motion: a play() inside the tap lets the page start the video later, when the voice begins
     // (needed on iPhones in Low Power Mode). Pause straight away unless the voice has already started.
     var self = this;
-    ["idle", "listen"].forEach(function (k) {
+    this._loopKeys().forEach(function (k) {
       var v = self.loops[k].video;
       if (!v.paused) return;
       var p = v.play();
-      var settle = function () { if (!(k === "idle" && self._moving)) v.pause(); };
+      var settle = function () { if (!(k === "talk" && self._moving)) v.pause(); };
       if (p && p.then) p.then(settle, function () { /* not allowed yet */ }); else settle();
     });
+  };
+
+  AvatarRenderer.prototype._loopKeys = function () {
+    return this.loops.talk === this.loops.idle ? ["idle", "listen"] : ["idle", "listen", "talk"];
   };
 
   AvatarRenderer.prototype._setMoving = function (moving) {
     if (moving === this._moving) return;
     this._moving = moving;
-    var v = this.loops.idle.video;
+    var v = this.loops.talk.video;
     if (moving) {
       var p = v.play();
       if (p && p.catch) p.catch(function () { /* retried on the next user gesture */ });
@@ -387,9 +408,15 @@
     this.speaking = a.speaking;
 
     // Which loop: idle while talking or outside a call, listening between replies ("always" motion only)
-    var wantMode = this.motion === "always" && this.callActive && !a.speaking && ts - this.lastVoiceAt > LISTEN_AFTER_MS
-      ? "listen" : "idle";
-    if (this.motion === "speech") this._setMoving(a.speaking || ts - this.lastVoiceAt < STILL_AFTER_MS);
+    var wantMode;
+    if (this.motion === "speech") {
+      wantMode = "talk";
+      this._setMoving(a.speaking || ts - this.lastVoiceAt < STILL_AFTER_MS);
+    } else {
+      // "always": the speaking loop plays continuously; the listening loop between replies in a call
+      wantMode = this.callActive && !a.speaking && ts - this.lastVoiceAt > LISTEN_AFTER_MS ? "listen" : "talk";
+    }
+    if (this.headMotion) this._updateHead(ts, dt, a);
     if (wantMode !== this.mode) {
       this.modeFrom = this.mode;
       this.mode = wantMode;
@@ -431,10 +458,67 @@
     return Math.max(0, Math.min(n - 1, i));
   };
 
-  AvatarRenderer.prototype._drawLoop = function (loop, v, alpha) {
+  // ------------------------------------------------------------------ head motion from the voice
+
+  AvatarRenderer.prototype._updateHead = function (ts, dt, a) {
+    var h = this.head;
+    var sec = dt / 1000;
+    // Loudness envelopes: a stressed word is a quick rise of the fast envelope over the slow one
+    var lvl = a.voiced ? a.level : 0;
+    h.envFast += (lvl - h.envFast) * (1 - Math.exp(-dt / 40));
+    h.envSlow += (lvl - h.envSlow) * (1 - Math.exp(-dt / 350));
+    // Motion fades in while speaking and out after the voice stops, so a still face stays still
+    var target = a.speaking ? 1 : 0;
+    h.amount += (target - h.amount) * (1 - Math.exp(-dt / (target ? 250 : 400)));
+    if (a.speaking && h.envFast - h.envSlow > 0.18 && h.envFast > 0.45 && ts - h.lastNod > NOD_GAP_MS) {
+      h.lastNod = ts;
+      h.pitchV += NOD_DEG * 14 * Math.min(1, h.envFast);   // a downward nod (degrees per second)
+      h.rollV += (Math.random() - 0.5) * NOD_DEG * 6;       // with a slight, varied tilt
+    }
+    // Springs pull the head back to rest (critically damped-ish: no wobble)
+    var k = 60, c = 13;
+    h.pitchV += (-k * h.pitch - c * h.pitchV) * sec;
+    h.pitch += h.pitchV * sec;
+    h.rollV += (-k * h.roll - c * h.rollV) * sec;
+    h.roll += h.rollV * sec;
+    h.pitch = Math.max(-2.5, Math.min(2.5, h.pitch));
+    h.roll = Math.max(-2.5, Math.min(2.5, h.roll));
+  };
+
+  /** Extra transform (canvas pixels) that tilts and dips the whole picture around the neck. */
+  AvatarRenderer.prototype._headMatrix = function (ts, v) {
+    var h = this.head;
+    if (!this.headMotion || !h || h.amount < 0.002) return null;
+    var t = ts / 1000;
+    var sway = SWAY_DEG * (0.6 * Math.sin(t * 0.83) + 0.4 * Math.sin(t * 1.37 + 1.1));
+    var rollDeg = (h.roll + sway) * h.amount;
+    var dip = h.pitch * h.amount;                       // nod: the head dips and returns
+    var rad = rollDeg * Math.PI / 180;
+    var cs = Math.cos(rad), sn = Math.sin(rad);
+    // Pivot at the neck (lower middle of the picture); zoom in slightly so edges never show
+    var px = v.ox + v.fw * v.s * 0.5, py = v.oy + v.fh * v.s * 0.85;
+    var z = 1 + 0.012 * h.amount;
+    var dy = dip / NOD_DEG * LIFT * v.fh * v.s;
+    var a = z * cs, b = z * sn, c = -z * sn, d = z * cs;
+    var e = px - a * px - c * py;
+    var f = py - b * px - d * py + dy;
+    return [a, b, c, d, e, f];
+  };
+
+  AvatarRenderer.prototype._place = function (hm, a, b, c, d, e, f) {
+    var ctx = this.ctx;
+    if (hm) {
+      ctx.setTransform(hm[0], hm[1], hm[2], hm[3], hm[4], hm[5]);
+      ctx.transform(a, b, c, d, e, f);
+    } else {
+      ctx.setTransform(a, b, c, d, e, f);
+    }
+  };
+
+  AvatarRenderer.prototype._drawLoop = function (loop, v, alpha, hm) {
     var ctx = this.ctx;
     ctx.globalAlpha = alpha;
-    ctx.setTransform(v.s, 0, 0, v.s, v.ox, v.oy);
+    this._place(hm, v.s, 0, 0, v.s, v.ox, v.oy);
     if (loop.video.readyState >= 2) {
       ctx.drawImage(loop.video, 0, 0, v.fw, v.fh);
     } else {
@@ -458,21 +542,22 @@
     ctx.fillStyle = "#000";
     ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
 
+    var hm = this._headMatrix(ts, v);
     var x = Math.min(1, (ts - this.modeChangedAt) / LOOP_XFADE_MS);
     if (this.modeFrom && x < 1) {
-      this._drawLoop(this.loops[this.modeFrom], v, 1);
-      this._drawLoop(this.loops[this.mode], v, x);
+      this._drawLoop(this.loops[this.modeFrom], v, 1, hm);
+      this._drawLoop(this.loops[this.mode], v, x, hm);
     } else {
-      this._drawLoop(this.loops[this.mode], v, 1);
+      this._drawLoop(this.loops[this.mode], v, 1, hm);
     }
 
-    // Mouth images are only placed on the idle loop (the one used while talking)
-    var idleWeight = this.mode === "idle" ? (this.modeFrom && x < 1 ? x : 1) : (this.modeFrom === "idle" && x < 1 ? 1 - x : 0);
-    var alpha = this.patchAlpha * idleWeight;
+    // Mouth images go on the loop on screen (during a cross-fade, the one mostly showing)
+    var loopKey = this.modeFrom && x < 0.5 ? this.modeFrom : this.mode;
+    var alpha = this.patchAlpha;
     if (alpha > 0.001 && this.cur >= 0) {
-      var loop = this.loops.idle;
+      var loop = this.loops[loopKey];
       var t = loop.info.m[this._frameIndex(loop)];
-      ctx.setTransform(
+      this._place(hm,
         v.s * t[0], v.s * t[1], v.s * t[2], v.s * t[3],
         v.s * t[4] + v.ox, v.s * t[5] + v.oy
       );
