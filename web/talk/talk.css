@@ -4,7 +4,11 @@ html, body { margin: 0; height: 100%; background: #0b0d10; color: #f3f4f6;
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif; }
 /* Video on top, controls underneath (never covering the face) */
 .stage { position: fixed; inset: 0; display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
-#avatar { position: relative; flex: 1 1 auto; min-height: 0; width: 100%; display: block; background: #000; }
+/* The avatar sits in the middle at two-thirds of the space, with room on every side */
+.view { position: relative; flex: 1 1 auto; min-height: 0; display: flex; align-items: center; justify-content: center; }
+#avatar { width: 66.667%; height: 66.667%; display: block; background: #000; border-radius: 18px;
+  box-shadow: 0 10px 40px rgba(0,0,0,.45); }
+.size-full #avatar { width: 100%; height: 100%; border-radius: 0; box-shadow: none; }
 .badge { position: absolute; top: max(12px, env(safe-area-inset-top)); left: 12px; padding: 4px 10px;
   border-radius: 999px; background: rgba(0,0,0,.55); font-size: 12px; letter-spacing: .02em; }
 .title { position: absolute; top: max(10px, env(safe-area-inset-top)); right: 12px; left: 110px; margin: 0;

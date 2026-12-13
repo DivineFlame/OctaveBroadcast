@@ -65,3 +65,22 @@ def test_rejects_short_video(tmp_path):
     with pytest.raises(PipelineError, match="too short"):
         build_avatar_pack(short, tmp_path / "pack", tmp_path / "private", Options(), lambda p, m: None,
                           work_root=tmp_path)
+
+
+def test_color_match_uses_skin_not_open_mouth():
+    import cv2
+    import numpy as np
+
+    from worker.pipeline import PatchGeometry, _masked_stats, color_match, skin_ring, soft_mask
+
+    geo = PatchGeometry(x0=0, y0=0, w=120, h=90, mouth_cx=60, mouth_cy=40)
+    mask = soft_mask(geo)
+    patch = np.full((90, 120, 3), (90, 120, 170), np.uint8)          # skin, a little darker than the idle loop
+    cv2.ellipse(patch, (60, 40), (22, 12), 0, 0, 360, (20, 15, 30), -1)  # dark open mouth
+    ref_skin = np.full((90, 120, 3), (110, 140, 190), np.uint8)
+    ref_mu, _ = _masked_stats(cv2.cvtColor(ref_skin, cv2.COLOR_BGR2LAB).astype(np.float32), skin_ring(mask))
+
+    out = color_match(patch, mask, ref_mu)
+    out_mu, _ = _masked_stats(cv2.cvtColor(out, cv2.COLOR_BGR2LAB).astype(np.float32), skin_ring(mask))
+    assert np.abs(out_mu - ref_mu).max() < 3          # skin matches the idle loop
+    assert out[40, 60].mean() < 70                    # the inside of the mouth stays dark

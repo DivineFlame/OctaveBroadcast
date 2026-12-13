@@ -20,8 +20,11 @@
 
   var FADE_IN_MS = 60;
   var FADE_OUT_MS = 140;
-  var BLEND_MS = 80;
-  var MIN_HOLD_MS = 70;
+  var BLEND_MS = 110;          // cross-fade between two mouth images
+  var MIN_HOLD_MS = 90;        // shortest time a mouth image stays before the next one
+  var OPEN_ATTACK_MS = 45;     // how fast the mouth opens (time constant)
+  var OPEN_RELEASE_MS = 85;    // how fast it closes
+  var OPEN_MAX_Q = 0.9;        // loudest speech uses the 90th-percentile opening, not the widest in the video
   var LOOP_XFADE_MS = 300;
   var LISTEN_AFTER_MS = 800;
   var HANGOVER_MS = 150;
@@ -36,6 +39,35 @@
       img.onerror = function () { reject(new Error("Could not load " + src)); };
       img.src = src;
     });
+  }
+
+  // Download a file completely (so playback never waits on the network) and report bytes as they arrive
+  async function fetchBlob(url, onBytes) {
+    var res = await fetch(url);
+    if (!res.ok) throw new Error("Could not load " + url);
+    if (!res.body || !res.body.getReader) {
+      var b = await res.blob();
+      onBytes(b.size);
+      return b;
+    }
+    var reader = res.body.getReader();
+    var chunks = [];
+    for (;;) {
+      var r = await reader.read();
+      if (r.done) break;
+      chunks.push(r.value);
+      onBytes(r.value.byteLength);
+    }
+    return new Blob(chunks, { type: res.headers.get("Content-Type") || "" });
+  }
+
+  async function contentLength(url) {
+    try {
+      var res = await fetch(url, { method: "HEAD" });
+      return parseInt(res.headers.get("Content-Length") || "0", 10) || 0;
+    } catch (e) {
+      return 0;
+    }
   }
 
   function loadVideo(src) {
@@ -120,15 +152,33 @@
     this.lastTs = 0;
   };
 
-  AvatarRenderer.prototype.load = async function (manifestUrl) {
+  /**
+   * Load the avatar pack. Every file is downloaded in full before this resolves, so nothing buffers once the
+   * conversation starts. onProgress(fraction 0..1) is called as bytes arrive.
+   */
+  AvatarRenderer.prototype.load = async function (manifestUrl, onProgress) {
     var base = manifestUrl.slice(0, manifestUrl.lastIndexOf("/") + 1);
     var res = await fetch(manifestUrl, { cache: "no-cache" });
     if (!res.ok) throw new Error("Avatar pack not found");
     var m = await res.json();
-    var sheets = await Promise.all(m.sheets.map(function (n) { return loadImage(base + n); }));
-    var poster = await loadImage(base + m.poster);
-    var idle = await loadVideo(base + m.loops.idle.src);
-    var listen = await loadVideo(base + m.loops.listen.src);
+    var files = [m.poster].concat(m.sheets, [m.loops.idle.src, m.loops.listen.src]).map(function (n) { return base + n; });
+    var sizes = await Promise.all(files.map(contentLength));
+    var total = sizes.reduce(function (a, b) { return a + b; }, 0);
+    var got = 0;
+    var report = function (n) {
+      got += n;
+      if (onProgress && total > 0) onProgress(Math.min(1, got / total));
+    };
+    if (onProgress) onProgress(0);
+    var blobs = await Promise.all(files.map(function (u) { return fetchBlob(u, report); }));
+    this._objectUrls = blobs.map(function (b) { return URL.createObjectURL(b); });
+    var urls = this._objectUrls;
+    var nSheets = m.sheets.length;
+    var poster = await loadImage(urls[0]);
+    var sheets = await Promise.all(urls.slice(1, 1 + nSheets).map(loadImage));
+    var idle = await loadVideo(urls[1 + nSheets]);
+    var listen = await loadVideo(urls[2 + nSheets]);
+    if (onProgress) onProgress(1);
     this.m = m;
     this.sheets = sheets;
     this.poster = poster;
@@ -292,11 +342,14 @@
   // ------------------------------------------------------------------ choosing a mouth image
 
   AvatarRenderer.prototype._choose = function (now, a) {
-    var targetOpen = a.voiced ? interpQ(this.openQ, Math.pow(a.level, 0.8) * 0.98) : this.openQ[1];
-    var targetWidth = a.voiced ? interpQ(this.widthQ, a.wide) : this.widthQ[10];
-    var k = targetOpen > this.openS ? 0.65 : 0.45;
-    this.openS += (targetOpen - this.openS) * k;
-    this.widthS += (targetWidth - this.widthS) * 0.3;
+    var targetOpen = a.voiced ? interpQ(this.openQ, Math.pow(a.level, 0.8) * OPEN_MAX_Q) : this.openQ[1];
+    var targetWidth = a.voiced ? interpQ(this.widthQ, 0.25 + 0.5 * a.wide) : this.widthQ[10];
+    // Time-based smoothing, so the mouth moves the same on 60 Hz and 120 Hz screens and never jitters
+    var dt = Math.min(Math.max(now - (this._chooseTs || now), 0), 100);
+    this._chooseTs = now;
+    var tau = targetOpen > this.openS ? OPEN_ATTACK_MS : OPEN_RELEASE_MS;
+    this.openS += (targetOpen - this.openS) * (1 - Math.exp(-dt / tau));
+    this.widthS += (targetWidth - this.widthS) * (1 - Math.exp(-dt / 140));
 
     var items = this.items;
     var curOpen = this.cur >= 0 ? items[this.cur][3] : this.openS;

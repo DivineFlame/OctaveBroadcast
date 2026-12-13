@@ -260,7 +260,7 @@ def soft_mask(geo: PatchGeometry) -> np.ndarray:
     yy, xx = np.mgrid[0:geo.h, 0:geo.w].astype(np.float32)
     ay = np.where(yy < cy, a_top, a_bot)
     d = np.sqrt(((xx - cx) / ax) ** 2 + ((yy - cy) / ay) ** 2)
-    soft = 0.38  # fraction of the radius used for the fade
+    soft = 0.5  # fraction of the radius used for the fade (wider = softer seam)
     t = np.clip((1.0 - d) / soft, 0.0, 1.0)
     return (t * t * (3.0 - 2.0 * t)).astype(np.float32)  # smoothstep
 
@@ -383,13 +383,27 @@ def _masked_stats(lab: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.nda
     return mu, np.sqrt(np.maximum(var, 1e-6))
 
 
-def color_match(patch: np.ndarray, mask: np.ndarray, ref_mu: np.ndarray, ref_sd: np.ndarray) -> np.ndarray:
+def skin_ring(mask: np.ndarray) -> np.ndarray:
+    """Weights for the skin around the mouth: the mask's soft edge, not the lips or the open mouth.
+
+    Colour is matched on this ring only. Matching on the whole patch would brighten open-mouth images (a dark
+    mouth lowers the average) and grey out the teeth and the inside of the mouth.
+    """
+    return np.clip(4.0 * mask * (1.0 - mask), 0.0, 1.0).astype(np.float32)
+
+
+def color_match(patch: np.ndarray, mask: np.ndarray, ref_mu: np.ndarray, ref_sd: np.ndarray | None = None) -> np.ndarray:
+    """Shift the patch's colour so the skin around the mouth matches the idle loop (lighting and white balance)."""
     lab = cv2.cvtColor(patch, cv2.COLOR_BGR2LAB).astype(np.float32)
-    mu, sd = _masked_stats(lab, mask)
-    gain = np.clip(ref_sd / sd, 0.75, 1.33)
-    out = (lab - mu) * gain + ref_mu
-    out = 0.25 * lab + 0.75 * out  # keep some of the original look
+    mu, _ = _masked_stats(lab, skin_ring(mask))
+    shift = np.clip(ref_mu - mu, -25.0, 25.0)
+    out = lab + shift
     return cv2.cvtColor(np.clip(out, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+
+def soften(patch: np.ndarray, sigma: float = 0.6) -> np.ndarray:
+    """A touch of blur so the mouth isn't crisper than the compressed video it is placed on."""
+    return cv2.GaussianBlur(patch, (0, 0), sigma)
 
 
 def build_sheets(patches: list[np.ndarray], mask: np.ndarray, geo: PatchGeometry, out_dir: Path,
@@ -543,13 +557,14 @@ def build_avatar_pack(src: Path, pack_dir: Path, private_dir: Path, opts: Option
             raise PipelineError("Some frames of the video could not be read. Try exporting the video again.")
 
         if ref_patches:
-            stats = [_masked_stats(cv2.cvtColor(p, cv2.COLOR_BGR2LAB).astype(np.float32), mask) for p in ref_patches]
+            ring = skin_ring(mask)
+            stats = [_masked_stats(cv2.cvtColor(p, cv2.COLOR_BGR2LAB).astype(np.float32), ring) for p in ref_patches]
             ref_mu = np.mean([s[0] for s in stats], axis=0)
             ref_sd = np.mean([s[1] for s in stats], axis=0)
         else:
             ref_mu = ref_sd = None
         ordered = [f for f in picked if f in patches]
-        patch_imgs = [color_match(patches[f], mask, ref_mu, ref_sd) if ref_mu is not None else patches[f]
+        patch_imgs = [soften(color_match(patches[f], mask, ref_mu) if ref_mu is not None else patches[f])
                       for f in ordered]
 
         stage = tmp_dir / "pack"
@@ -564,8 +579,9 @@ def build_avatar_pack(src: Path, pack_dir: Path, private_dir: Path, opts: Option
             for k in order:
                 yield cv2.imdecode(np.frombuffer(loop_jpegs[k], dtype=np.uint8), cv2.IMREAD_COLOR)
 
-        encode_frames(frames_for(idle_order), w, h, opts.fps, stage / "idle.mp4")
-        encode_frames(frames_for(listen_order), w, h, opts.fps, stage / "listen.mp4")
+        # Higher quality than the default so the face around the mouth isn't blurrier than the mouth images
+        encode_frames(frames_for(idle_order), w, h, opts.fps, stage / "idle.mp4", crf=20)
+        encode_frames(frames_for(listen_order), w, h, opts.fps, stage / "listen.mp4", crf=20)
         poster = cv2.imdecode(np.frombuffer(loop_jpegs[idle[0]], dtype=np.uint8), cv2.IMREAD_COLOR)
         cv2.imwrite(str(stage / "poster.jpg"), poster, [cv2.IMWRITE_JPEG_QUALITY, 88])
 

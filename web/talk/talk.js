@@ -5,6 +5,7 @@
   var $ = function (id) { return document.getElementById(id); };
   var slug = decodeURIComponent(location.pathname.split("/").filter(Boolean).pop() || "");
   var params = new URLSearchParams(location.search);
+  if (new URLSearchParams(location.search).get("size") === "full") document.documentElement.classList.add("size-full");
   var embedded = location.pathname.indexOf("/embed/") === 0;
   if (embedded) {
     document.documentElement.classList.add("embedded");
@@ -197,6 +198,20 @@
     });
   }
 
+  // Size the avatar to two-thirds of the space. On wide screens, match the video's shape so there are no
+  // black bars; on tall screens (phones), fill the box and crop the sides, keeping the face centred.
+  function fitAvatar() {
+    var canvas = $("avatar");
+    var m = state.renderer && state.renderer.m;
+    if (!m || document.documentElement.classList.contains("size-full")) return;
+    var view = canvas.parentElement;
+    var w = view.clientWidth * 2 / 3, h = view.clientHeight * 2 / 3;
+    var ar = m.frame.w / m.frame.h;
+    if (w / h > ar) w = h * ar;           // box wider than the video: no side bars
+    canvas.style.width = Math.round(w) + "px";
+    canvas.style.height = Math.round(h) + "px";
+  }
+
   async function init() {
     var info;
     try {
@@ -211,12 +226,20 @@
     if (!info.avatar_ready) return fail("This avatar is still being prepared. Please try again a little later.");
     try {
       state.renderer = new window.AvatarRenderer($("avatar"), { motion: params.get("motion") === "always" ? "always" : "speech" });
-      await state.renderer.load(info.manifest_url);
+      $("start-label").textContent = "Getting ready…";
+      await state.renderer.load(info.manifest_url, function (f) {
+        var pct = Math.round(f * 100);
+        $("loading").textContent = "Loading the avatar… " + pct + "%";
+        $("start-label").textContent = "Getting ready… " + pct + "%";
+      });
       state.renderer.start();
+      fitAvatar();
+      window.addEventListener("resize", fitAvatar);
     } catch (e) {
       return fail("The avatar could not be loaded. Please refresh the page.");
     }
     show("loading", false);
+    $("start-label").textContent = "Connecting to the voice agent…";
 
     if (params.get("test") === "1") setupTestMode();
     if (params.get("debug") === "1") window.__obRenderer = state.renderer;
@@ -237,14 +260,18 @@
 
     if (!info.widget) {
       setStatus("The voice agent isn't set up for this link yet.");
+      $("start-label").textContent = "Not available";
       return;
     }
     try {
       state.widget = await loadWidget(info.widget, state.run ? contextFor(state.run) : { play: slug });
       wireWidget(state.widget);
+      // Everything is downloaded and the agent is loaded: only now can the viewer start
+      $("start-label").textContent = "Tap to start";
       $("start").disabled = false;
     } catch (e) {
       setStatus(e.message);
+      $("start-label").textContent = "Not available";
     }
   }
 

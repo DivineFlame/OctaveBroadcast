@@ -13,7 +13,7 @@
 </head>
 <body>
   <main class="stage">
-    <canvas id="avatar" aria-label="AI avatar video"></canvas>
+    <div class="view"><canvas id="avatar" aria-label="AI avatar video"></canvas></div>
     <div class="badge">AI avatar</div>
     <h1 id="title" class="title"></h1>
 
@@ -23,7 +23,7 @@
     <div class="controls">
       <p id="status" class="status" aria-live="polite"></p>
       <button id="start" class="btn start" type="button" disabled>
-        <span class="mic" aria-hidden="true"></span><span id="start-label">Tap to start</span>
+        <span class="mic" aria-hidden="true"></span><span id="start-label">Loading…</span>
       </button>
       <button id="end" class="btn end" type="button" hidden>End</button>
       <p id="note" class="note">Your browser will ask to use the microphone so you can talk and ask questions.</p>
