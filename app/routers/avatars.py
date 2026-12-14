@@ -14,6 +14,18 @@ from ..models import Avatar, User, utcnow
 from ..security import current_user
 from ..usage import check_avatar_limit, resolve_workspace
 
+
+def pack_url(a: Avatar, name: str) -> str:
+    """Address of a file in an avatar's pack, tagged with when the avatar last changed.
+
+    Reprocessing rewrites the pack under the same file names and browsers cache them for a day, so the tag
+    makes them load the new files instead of mixing old and new ones.
+    """
+    stamp = a.updated_at or a.created_at
+    version = f"?v={int(stamp.timestamp())}" if stamp else ""
+    return f"/media/avatars/{a.id}/pack/{name}{version}"
+
+
 router = APIRouter(prefix="/api/avatars", tags=["avatars"])
 
 ALLOWED_EXT = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi"}
@@ -26,7 +38,7 @@ CONSENT_TEXT = (
 
 def avatar_out(a: Avatar) -> dict:
     settings = get_settings()
-    manifest = f"/media/avatars/{a.id}/pack/manifest.json" if a.status == "ready" else None
+    manifest = pack_url(a, "manifest.json") if a.status == "ready" else None
     return {
         "id": a.id,
         "name": a.name,
@@ -47,7 +59,7 @@ def avatar_out(a: Avatar) -> dict:
         "patch_count": a.patch_count,
         "pack_bytes": a.pack_bytes,
         "manifest_url": manifest,
-        "poster_url": f"/media/avatars/{a.id}/pack/poster.jpg" if a.status == "ready" else None,
+        "poster_url": pack_url(a, "poster.jpg") if a.status == "ready" else None,
         "voice_sample_url": f"/api/avatars/{a.id}/voice-sample" if a.status == "ready" else None,
         "created_at": a.created_at.isoformat(),
         "updated_at": a.updated_at.isoformat() if a.updated_at else None,

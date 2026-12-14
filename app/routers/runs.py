@@ -19,6 +19,7 @@ from ..db import get_db
 from ..models import Play, Run, User, WebhookEvent, utcnow
 from ..usage import play_availability
 from .ads import public_ads
+from .avatars import pack_url
 from ..ratelimit import client_ip, public_limiter
 from ..security import current_user
 
@@ -240,8 +241,8 @@ def public_play(slug: str, request: Request, db: Session = Depends(get_db)):
         "name": play.name,
         "title": play.title or play.name,
         "avatar_ready": ready,
-        "manifest_url": f"/media/avatars/{avatar.id}/pack/manifest.json" if ready and avatar else None,
-        "poster_url": f"/media/avatars/{avatar.id}/pack/poster.jpg" if ready and avatar else None,
+        "manifest_url": pack_url(avatar, "manifest.json") if ready and avatar else None,
+        "poster_url": pack_url(avatar, "poster.jpg") if ready and avatar else None,
         "widget": {"src": play.widget_src, "attrs": json.loads(play.widget_attrs or "{}")} if play.widget_src else None,
         "ads": public_ads(play),
     }

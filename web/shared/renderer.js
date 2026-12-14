@@ -180,7 +180,11 @@
     var m = await res.json();
     var hasTalk = !!(m.loops.talk && m.loops.talk.src);
     var loopFiles = [m.loops.idle.src, m.loops.listen.src].concat(hasTalk ? [m.loops.talk.src] : []);
-    var files = [m.poster].concat(m.sheets, loopFiles).map(function (n) { return base + n; });
+    // Reprocessing an avatar rewrites these files under the same names, and browsers keep them for a day.
+    // Tag each address with this pack's build time, so a rebuilt pack never mixes with cached old files
+    // (old mouth images with new positions put mouths in the wrong place).
+    var ver = m.created_at ? "?v=" + encodeURIComponent(m.created_at) : "";
+    var files = [m.poster].concat(m.sheets, loopFiles).map(function (n) { return base + n + ver; });
     var sizes = await Promise.all(files.map(contentLength));
     var total = sizes.reduce(function (a, b) { return a + b; }, 0);
     var got = 0;
@@ -521,9 +525,21 @@
 
   AvatarRenderer.prototype._frameIndex = function (loop) {
     var n = loop.info.frames;
-    var t = loop.mediaTime != null ? loop.mediaTime : loop.video.currentTime;
+    var ct = loop.video.currentTime;
+    var mt = loop.mediaTime;
+    // The frame callback's time is exact when it is fresh, but browsers call it rarely (or never) for videos
+    // that aren't on the page, so it can be seconds old. A stale time puts the mouth where the face was
+    // earlier: use it only when it is within a frame and a half of the playback position.
+    var t = mt != null && Math.abs(ct - mt) < 1.5 / this.m.fps ? mt : ct;
     var i = Math.floor(t * this.m.fps + 0.001);
     return Math.max(0, Math.min(n - 1, i));
+  };
+
+  /** The face position (canonical -> frame) for the picture drawn for this loop right now. */
+  AvatarRenderer.prototype._faceMatrix = function (loop) {
+    // Until the video has a frame to show, the poster is drawn instead: it is the idle loop's first frame
+    if (loop.video.readyState < 2) return this.loops.idle.info.m[0];
+    return loop.info.m[this._frameIndex(loop)];
   };
 
   // ------------------------------------------------------------------ head motion from the voice
@@ -623,8 +639,7 @@
     var loopKey = this.modeFrom && x < 0.5 ? this.modeFrom : this.mode;
     var alpha = this.patchAlpha;
     if (alpha > 0.001 && this.cur >= 0) {
-      var loop = this.loops[loopKey];
-      var t = loop.info.m[this._frameIndex(loop)];
+      var t = this._faceMatrix(this.loops[loopKey]);
       this._place(hm,
         v.s * t[0], v.s * t[1], v.s * t[2], v.s * t[3],
         v.s * t[4] + v.ox, v.s * t[5] + v.oy
