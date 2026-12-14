@@ -441,7 +441,7 @@ def color_match(patch: np.ndarray, mask: np.ndarray, ref_mu: np.ndarray, ref_sd:
     return cv2.cvtColor(np.clip(out, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
 
 
-def soften(patch: np.ndarray, sigma: float = 0.6) -> np.ndarray:
+def soften(patch: np.ndarray, sigma: float = 0.4) -> np.ndarray:
     """A touch of blur so the mouth isn't crisper than the compressed video it is placed on."""
     return cv2.GaussianBlur(patch, (0, 0), sigma)
 

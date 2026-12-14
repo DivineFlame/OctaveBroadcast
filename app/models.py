@@ -5,6 +5,7 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import true as sa_true
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
@@ -98,6 +99,8 @@ class Play(Base):
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     # Ads around the avatar: seconds before the next ad on the same side
     ad_rotate_seconds: Mapped[int] = mapped_column(Integer, default=8, server_default="8")
+    # Show the ads at all (switched in admin; when off the avatar gets the whole screen)
+    ads_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=sa_true())
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 

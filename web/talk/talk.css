@@ -6,9 +6,10 @@ html, body { margin: 0; height: 100%; background: #0b0d10; color: #f3f4f6;
 .stage { position: fixed; inset: 0; display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
 /* Avatar in the middle (two-thirds of the space), ads in the frame around it */
 .view { position: relative; flex: 1 1 auto; min-height: 0; display: grid; gap: 10px; padding: 6px 12px;
-  grid-template-columns: 1fr 4fr 1fr; grid-template-rows: 1fr 4fr 1fr;
+  grid-template-columns: 1fr auto 1fr; grid-template-rows: 1fr 4fr 1fr;
   grid-template-areas: "top top top" "left avatar right" "bottom bottom bottom"; }
 .avatar-cell { grid-area: avatar; min-width: 0; min-height: 0; display: flex; align-items: center; justify-content: center; }
+/* The avatar is a square; talk.js sizes it to the space it has */
 #avatar { width: 100%; height: 100%; display: block; background: #000; border-radius: 18px;
   box-shadow: 0 10px 40px rgba(0,0,0,.45); }
 .size-full .view { grid-template-columns: 0 1fr 0; grid-template-rows: 0 1fr 0; gap: 0; padding: 0; }
@@ -22,12 +23,15 @@ html, body { margin: 0; height: 100%; background: #0b0d10; color: #f3f4f6;
 .ad img.on { opacity: 1; }
 /* Phones: no room beside the avatar, so ads go above and below it only */
 @media (max-width: 700px) {
-  .view { grid-template-columns: 1fr; grid-template-rows: auto 1fr auto; gap: 8px; padding: 4px 10px;
+  .view, .no-ads .view { grid-template-columns: 1fr; grid-template-rows: auto 1fr auto; gap: 8px; padding: 4px 10px;
     grid-template-areas: "top" "avatar" "bottom"; }
   .ad-left, .ad-right { display: none; }
   .ad-top, .ad-bottom { aspect-ratio: 8 / 1; }
   .ad-top:empty, .ad-bottom:empty { display: none; }
 }
+/* Ads switched off (or none uploaded): the square avatar gets the whole screen */
+.no-ads .view { grid-template-columns: 0 1fr 0; grid-template-rows: 0 1fr 0; gap: 0; }
+.no-ads .ad { display: none; }
 /* On other websites (embedded), just the avatar */
 .embedded .ad { display: none; }
 .embedded .view { grid-template-columns: 0 1fr 0; grid-template-rows: 0 1fr 0; gap: 0; padding: 4px; }
@@ -56,3 +60,8 @@ html, body { margin: 0; height: 100%; background: #0b0d10; color: #f3f4f6;
 .embedded .title { display: none; }
 .embedded .note { display: none; }
 .embedded .controls { padding: 8px 10px 10px; }
+/* Phones with ads off: one column, the square avatar centred (after the rules above so it wins) */
+@media (max-width: 700px) {
+  .no-ads .view { grid-template-columns: 1fr; grid-template-rows: 0 1fr 0; gap: 0;
+    grid-template-areas: "top" "avatar" "bottom"; }
+}

@@ -95,3 +95,15 @@ def test_rejects_bad_input_and_cleans_up(admin, client, app_env):
     _upload(admin, play["id"], "left", _png(100, 300))
     admin.delete(f"/api/plays/{play['id']}")
     assert not folder.exists()
+
+
+def test_ads_switch_off_and_on(admin, client):
+    play = _play(admin, "switch-play")
+    _upload(admin, play["id"], "top", _png(728, 90))
+    assert len(client.get("/api/public/plays/switch-play").json()["ads"]["items"]) == 1
+    off = admin.put(f"/api/plays/{play['id']}/ads/settings", json={"enabled": False}).json()
+    assert off["enabled"] is False and off["rotate_seconds"] == 8 and len(off["ads"]) == 1  # ads are kept
+    pub = client.get("/api/public/plays/switch-play").json()["ads"]
+    assert pub == {"enabled": False, "rotate_seconds": 8, "items": []}
+    admin.put(f"/api/plays/{play['id']}/ads/settings", json={"enabled": True})
+    assert len(client.get("/api/public/plays/switch-play").json()["ads"]["items"]) == 1

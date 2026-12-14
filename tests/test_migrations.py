@@ -29,7 +29,7 @@ def test_init_db_is_repeatable_and_adopts_old_databases(app_env):
     tables = set(inspect(get_engine()).get_table_names())
     assert {"alembic_version", "users", "avatars", "plays", "runs", "webhook_events"} <= tables
     with get_engine().connect() as conn:
-        assert conn.execute(text("select version_num from alembic_version")).scalar() == "0004"
+        assert conn.execute(text("select version_num from alembic_version")).scalar() == "0005"
 
 
 def test_existing_data_moves_into_default_workspace(app_env):

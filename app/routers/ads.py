@@ -36,7 +36,8 @@ class MoveIn(BaseModel):
 
 
 class AdSettings(BaseModel):
-    rotate_seconds: int = Field(ge=3, le=120)
+    rotate_seconds: int | None = Field(default=None, ge=3, le=120)
+    enabled: bool | None = None
 
 
 def clean_link(url: str | None) -> str:
@@ -84,6 +85,7 @@ def _ad(db: Session, play_id: str, ad_id: str) -> PlayAd:
 def _listing(play: Play) -> dict:
     return {
         "rotate_seconds": play.ad_rotate_seconds,
+        "enabled": play.ads_enabled,
         "slot_sizes": {k: {"w": w, "h": h} for k, (w, h) in SLOT_SIZES.items()},
         "max_per_side": MAX_PER_SIDE,
         "ads": [ad_out(a) for a in play.ads],
@@ -98,7 +100,10 @@ def list_ads(play_id: str, user: User = Depends(current_user), db: Session = Dep
 @router.put("/settings")
 def ad_settings(play_id: str, body: AdSettings, user: User = Depends(current_user), db: Session = Depends(get_db)):
     play = _play(db, play_id)
-    play.ad_rotate_seconds = body.rotate_seconds
+    if body.rotate_seconds is not None:
+        play.ad_rotate_seconds = body.rotate_seconds
+    if body.enabled is not None:
+        play.ads_enabled = body.enabled
     db.commit()
     db.refresh(play)
     return _listing(play)
@@ -194,8 +199,8 @@ def public_ads(play: Play) -> dict:
     items = [
         {"id": a.id, "side": a.side, "src": f"/media/ads/{a.play_id}/{a.filename}", "link": bool(a.link_url)}
         for a in sorted(play.ads, key=lambda a: (a.side, a.sort_order)) if a.active
-    ]
-    return {"rotate_seconds": play.ad_rotate_seconds, "items": items}
+    ] if play.ads_enabled else []
+    return {"enabled": play.ads_enabled, "rotate_seconds": play.ad_rotate_seconds, "items": items}
 
 
 @public_router.get("/go/ad/{ad_id}")

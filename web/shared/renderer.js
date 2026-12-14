@@ -24,10 +24,13 @@
 
   var FADE_IN_MS = 60;
   var FADE_OUT_MS = 140;
-  var BLEND_MS = 110;          // cross-fade between two mouth images
-  var MIN_HOLD_MS = 90;        // shortest time a mouth image stays before the next one
-  var OPEN_ATTACK_MS = 45;     // how fast the mouth opens (time constant)
-  var OPEN_RELEASE_MS = 85;    // how fast it closes
+  var BLEND_MS = 75;           // cross-fade between two mouth images
+  var MIN_HOLD_MS = 60;        // shortest time a mouth image stays before the next one
+  var OPEN_ATTACK_MS = 18;     // how fast the mouth opens (time constant)
+  var OPEN_RELEASE_MS = 40;    // how fast it closes
+  var PROCESS_LAG_MS = 35;     // the analysis window and smoothing already put the mouth about this far behind
+  var WIDTH_MS = 90;           // how fast the lips spread or round
+  var MAX_SYNC_DELAY_MS = 200; // the mouth waits for the speakers' delay, up to this much
   var OPEN_MAX_Q = 0.9;        // loudest speech uses the 90th-percentile opening, not the widest in the video
   var LOOP_XFADE_MS = 300;
   var LISTEN_AFTER_MS = 800;
@@ -147,8 +150,10 @@
   AvatarRenderer.prototype._resetDynamics = function () {
     this.floorDb = -60;
     this.peakDb = -20;
-    this.hfMean = 0.15;
-    this.lfMean = 0.45;
+    this.f1Mean = 0.45;     // share of "open vowel" energy (first formant high) in speech
+    this.f2Mean = 0.45;     // share of "spread lips" energy (second formant high)
+    this.frMean = 0.12;     // share of hiss (s, sh, f)
+    this.history = [];      // recent analyses, to line the mouth up with what the speakers are playing
     this.openS = 0;
     this.widthS = 0;
     this.lastVoiceAt = -1e9;
@@ -293,8 +298,8 @@
     if (this.audioCtx === ctx) return;
     this.audioCtx = ctx;
     this.analyser = ctx.createAnalyser();
-    this.analyser.fftSize = 2048;
-    this.analyser.smoothingTimeConstant = 0.15;
+    this.analyser.fftSize = 1024;               // ~21 ms windows: syllables are caught as they happen
+    this.analyser.smoothingTimeConstant = 0.1;
     this.freq = new Float32Array(this.analyser.frequencyBinCount);
   };
 
@@ -328,7 +333,7 @@
   // ------------------------------------------------------------------ audio analysis
 
   AvatarRenderer.prototype._analyse = function (now) {
-    if (!this.analyser) return { speaking: false, level: 0, wide: 0.5 };
+    if (!this.analyser) return { speaking: false, voiced: false, level: 0, wide: 0.5, open: 1 };
     this.analyser.getFloatFrequencyData(this.freq);
     var sr = this.audioCtx.sampleRate;
     var binHz = sr / this.analyser.fftSize;
@@ -340,40 +345,68 @@
       return s;
     }
     var speech = band(250, 3500) + 1e-12;
-    var low = band(250, 900);
-    var high = band(3500, 8000);
+    // Rough formant bands: the first formant (F1) rises as the jaw opens ("aa"); the second (F2) rises as the
+    // lips spread ("ee") and falls as they round ("oo")
+    var f1lo = band(200, 500), f1hi = band(550, 1100);
+    var f2lo = band(800, 1500), f2hi = band(1800, 3200);
+    var fric = band(3500, 8000);
     var db = 10 * Math.log10(speech);
+    var dt = Math.min(Math.max(now - (this._anTs || now), 0), 100);
+    this._anTs = now;
 
-    // Track background floor and recent peak
-    if (db < this.floorDb) this.floorDb = db; else this.floorDb += 0.02;
-    if (db > this.peakDb) this.peakDb = db; else this.peakDb -= 0.03;
+    // Background floor and recent peak (time-based, so the same at any screen refresh rate)
+    if (db < this.floorDb) this.floorDb = db; else this.floorDb += 1.2 * dt / 1000;
+    if (db > this.peakDb) this.peakDb = db; else this.peakDb -= 1.8 * dt / 1000;
     if (this.peakDb < this.floorDb + 20) this.peakDb = this.floorDb + 20;
 
     var voiced = db > this.floorDb + 12 && db > -85;
     if (voiced) this.lastVoiceAt = now;
     var speaking = now - this.lastVoiceAt < HANGOVER_MS;
     var level = Math.max(0, Math.min(1, (db - (this.floorDb + 8)) / Math.max(this.peakDb - this.floorDb - 8, 10)));
-    var hf = high / speech;
-    var lf = low / speech;
+    var r1 = f1hi / (f1lo + f1hi + 1e-12);
+    var r2 = f2hi / (f2lo + f2hi + 1e-12);
+    var rf = fric / (speech + fric);
     if (voiced) {
-      this.hfMean += (hf - this.hfMean) * 0.02;
-      this.lfMean += (lf - this.lfMean) * 0.02;
+      var k = 1 - Math.exp(-dt / 1500);       // adapt to this voice over a second or two
+      this.f1Mean += (r1 - this.f1Mean) * k;
+      this.f2Mean += (r2 - this.f2Mean) * k;
+      this.frMean += (rf - this.frMean) * k;
     }
-    var wide = Math.max(0, Math.min(1, 0.5 + 2.0 * (hf - this.hfMean) - 1.5 * (lf - this.lfMean)));
-    return { speaking: speaking, voiced: voiced, level: voiced ? level : 0, wide: wide };
+    // How open this sound is compared with the voice's average (0.35 = "ee"/"oo"/"s", 1.25 = "aa")
+    var openVowel = r1 - this.f1Mean;
+    var open = Math.max(0.55, Math.min(1.25, 0.85 + 1.8 * openVowel - 0.8 * Math.max(0, rf - this.frMean)));
+    // How spread the lips are (0 = rounded "oo", 1 = spread "ee"). Open vowels ("aa") keep a neutral width:
+    // their low second formant would otherwise read as rounding.
+    var spread = 2.2 * (r2 - this.f2Mean) * (1 - Math.max(0, Math.min(0.85, openVowel * 4)));
+    var wide = Math.max(0, Math.min(1, 0.5 + spread + 0.6 * (rf - this.frMean)));
+    var result = { speaking: speaking, voiced: voiced, level: voiced ? level : 0, wide: wide, open: open, t: now };
+
+    // The speakers play sound a little after it passes through here (more on Bluetooth). Show the mouth for
+    // the sound being heard now, not the sound about to be heard.
+    var ctx = this.audioCtx;
+    var delay = Math.min(MAX_SYNC_DELAY_MS,
+      Math.max(0, 1000 * ((ctx.outputLatency || 0) + (ctx.baseLatency || 0)) - PROCESS_LAG_MS));
+    var h = this.history;
+    h.push(result);
+    while (h.length > 2 && h[1].t <= now - delay) h.shift();
+    var out = delay > 4 ? h[0] : result;
+    this.lastAnalysis = out;
+    // Speaking/voice timing stays current, so the face starts and stops moving with the sound
+    return { speaking: speaking, voiced: out.voiced, level: out.level, wide: out.wide, open: out.open };
   };
 
   // ------------------------------------------------------------------ choosing a mouth image
 
   AvatarRenderer.prototype._choose = function (now, a) {
-    var targetOpen = a.voiced ? interpQ(this.openQ, Math.pow(a.level, 0.8) * OPEN_MAX_Q) : this.openQ[1];
-    var targetWidth = a.voiced ? interpQ(this.widthQ, 0.25 + 0.5 * a.wide) : this.widthQ[10];
+    var openness = Math.min(1, Math.pow(a.level, 0.7) * a.open) * OPEN_MAX_Q;
+    var targetOpen = a.voiced ? interpQ(this.openQ, openness) : this.openQ[1];
+    var targetWidth = a.voiced ? interpQ(this.widthQ, 0.15 + 0.7 * a.wide) : this.widthQ[10];
     // Time-based smoothing, so the mouth moves the same on 60 Hz and 120 Hz screens and never jitters
     var dt = Math.min(Math.max(now - (this._chooseTs || now), 0), 100);
     this._chooseTs = now;
     var tau = targetOpen > this.openS ? OPEN_ATTACK_MS : OPEN_RELEASE_MS;
     this.openS += (targetOpen - this.openS) * (1 - Math.exp(-dt / tau));
-    this.widthS += (targetWidth - this.widthS) * (1 - Math.exp(-dt / 140));
+    this.widthS += (targetWidth - this.widthS) * (1 - Math.exp(-dt / WIDTH_MS));
 
     var items = this.items;
     var curOpen = this.cur >= 0 ? items[this.cur][3] : this.openS;
@@ -383,7 +416,7 @@
       var dO = (it[3] - this.openS) / this.openRange;
       var dW = (it[4] - this.widthS) / this.widthRange;
       var dC = (it[3] - curOpen) / this.openRange;
-      var c = dO * dO + 0.35 * dW * dW + 0.15 * dC * dC;
+      var c = dO * dO + 0.6 * dW * dW + 0.12 * dC * dC;
       if (c < bestCost) { bestCost = c; best = i; }
       if (i === this.cur) curCost = c;
     }
@@ -392,7 +425,7 @@
       this.curSince = now;
       return;
     }
-    if (best !== this.cur && now - this.curSince >= MIN_HOLD_MS && bestCost < curCost * 0.85) {
+    if (best !== this.cur && now - this.curSince >= MIN_HOLD_MS && bestCost < curCost * 0.88) {
       this.prev = this.cur;
       this.cur = best;
       this.curSince = now;

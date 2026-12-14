@@ -526,8 +526,14 @@
     }
     function render() {
       var secs = h("input", { type: "number", min: "3", max: "120", value: String(data.rotate_seconds), style: "width:90px" });
+      var onOff = h("input", { type: "checkbox", checked: data.enabled, onchange: function () {
+        act(api("PUT", "/api/plays/" + p.id + "/ads/settings", { enabled: onOff.checked }))
+          .then(function () { toast(onOff.checked ? "Ads are on" : "Ads are off: the avatar fills the screen"); });
+      } });
       wrap.replaceChildren(
-        h("h2", { text: "Ads around the avatar" }),
+        h("div", { class: "row spread" }, h("h2", { text: "Ads around the avatar", style: "margin:0" }),
+          h("label", { class: "switch" }, onOff, h("span", { text: data.enabled ? "On" : "Off" }))),
+        data.enabled ? null : h("p", { class: "banner", text: "Ads are switched off for this play. Viewers see only the avatar, larger and centred. Your uploaded ads are kept." }),
         h("p", { class: "hint", text: "Images or GIFs shown on the four sides of the talk page, around the avatar. Phones show the top and bottom ads only. When a side has several ads they take turns." }),
         h("div", { class: "row" }, h("label", { text: "Change ads every", style: "margin:0" }), secs, h("span", { text: "seconds" }),
           h("button", { type: "button", class: "secondary", text: "Save", onclick: function () {

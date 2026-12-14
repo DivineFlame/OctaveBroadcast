@@ -210,25 +210,37 @@
 
   // Size the avatar to two-thirds of the space. On wide screens, match the video's shape so there are no
   // black bars; on tall screens (phones), fill the box and crop the sides, keeping the face centred.
+  // The avatar is a square in the middle of the screen. With ads it fills the middle of the ad frame; with
+  // ads off it grows to (nearly) the full height or width of the screen.
   function fitAvatar() {
     var canvas = $("avatar");
-    var r = state.renderer, m = r && r.m;
-    if (!m || document.documentElement.classList.contains("size-full")) return;
-    var cell = canvas.parentElement;
-    var w = cell.clientWidth, h = cell.clientHeight;
-    if (!r.centerFace) {
-      // Whole video: match its shape so there are no black bars
-      var ar = m.frame.w / m.frame.h;
-      if (w / h > ar) w = h * ar; else h = w / ar;
+    if (document.documentElement.classList.contains("size-full")) return;
+    var cell = canvas.parentElement, view = cell.parentElement;
+    var phone = window.matchMedia("(max-width: 700px)").matches;
+    var noAds = document.documentElement.classList.contains("no-ads") || embedded;
+    var side;
+    if (phone) {
+      side = Math.min(cell.clientWidth, cell.clientHeight);
+    } else if (noAds) {
+      side = Math.min(view.clientWidth, view.clientHeight) * 0.96;
+    } else {
+      // Middle row height, but leave the side columns at least a sixth of the width each
+      side = Math.min(cell.clientHeight, view.clientWidth * 2 / 3);
     }
-    canvas.style.width = Math.round(w) + "px";
-    canvas.style.height = Math.round(h) + "px";
+    side = Math.max(120, Math.floor(side));
+    canvas.style.width = side + "px";
+    canvas.style.height = side + "px";
   }
 
   // ------------------------------------------------------------------ ads around the avatar
 
   function setupAds(ads) {
-    if (embedded || !ads || !ads.items || !ads.items.length) return;
+    if (embedded || !ads || !ads.items || !ads.items.length) {
+      document.documentElement.classList.add("no-ads");
+      fitAvatar();
+      return;
+    }
+    document.documentElement.classList.remove("no-ads");
     var every = Math.max(3, ads.rotate_seconds || 8) * 1000;
     ["top", "bottom", "left", "right"].forEach(function (side) {
       var items = ads.items.filter(function (a) { return a.side === side; });
@@ -281,6 +293,7 @@
     $("title").textContent = info.title;
     if (info.available === false) return fail(info.message || "This broadcast isn't available right now.");
     setupAds(info.ads);
+    window.addEventListener("resize", fitAvatar);
 
     if (!info.avatar_ready) return fail("This avatar is still being prepared. Please try again a little later.");
     try {
@@ -297,7 +310,6 @@
       });
       state.renderer.start();
       fitAvatar();
-      window.addEventListener("resize", fitAvatar);
     } catch (e) {
       return fail("The avatar could not be loaded. Please refresh the page.");
     }
