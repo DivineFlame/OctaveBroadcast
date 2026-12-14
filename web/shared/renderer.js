@@ -1,8 +1,8 @@
 /*
  * OctaveBroadcast avatar renderer.
  *
- * Plays the idle/listening loops from an avatar pack and, while audio is playing, pastes
- * matching mouth images from the pack onto the idle loop, chosen from the live sound.
+ * Plays the idle/listening loops from an avatar pack and pastes mouth images from the pack onto them: matching
+ * mouths chosen from the live sound while audio plays, and a closed, resting mouth in silence.
  *
  *   const r = new AvatarRenderer(canvas);
  *   await r.load("/media/avatars/<id>/pack/manifest.json");
@@ -22,13 +22,12 @@
 (function () {
   "use strict";
 
-  var FADE_IN_MS = 60;
-  var FADE_OUT_MS = 140;
-  var BLEND_MS = 75;           // cross-fade between two mouth images
-  var MIN_HOLD_MS = 60;        // shortest time a mouth image stays before the next one
+  var FADE_IN_MS = 120;        // the mouth image fades in once when the avatar first appears
+  var BLEND_MS = 55;           // cross-fade between two mouth images
+  var MIN_HOLD_MS = 45;        // shortest time a mouth image stays before the next one
   var OPEN_ATTACK_MS = 18;     // how fast the mouth opens (time constant)
   var OPEN_RELEASE_MS = 40;    // how fast it closes
-  var PROCESS_LAG_MS = 35;     // the analysis window and smoothing already put the mouth about this far behind
+  var PROCESS_LAG_MS = 60;     // the analysis window and smoothing already put the mouth about this far behind (measured)
   var WIDTH_MS = 90;           // how fast the lips spread or round
   var MAX_SYNC_DELAY_MS = 200; // the mouth waits for the speakers' delay, up to this much
   var OPEN_MAX_Q = 0.9;        // loudest speech uses the 90th-percentile opening, not the widest in the video
@@ -459,11 +458,13 @@
       this.modeChangedAt = ts;
     }
 
-    // Mouth image fade in/out with speech
-    var targetAlpha = a.speaking ? 1 : 0;
-    var rate = dt / (targetAlpha > this.patchAlpha ? FADE_IN_MS : FADE_OUT_MS);
-    this.patchAlpha += Math.max(-rate, Math.min(rate, targetAlpha - this.patchAlpha));
-    if (this.patchAlpha > 0 || a.speaking) this._choose(ts, a);
+    // The mouth image stays on all the time: a closed, resting mouth in silence, matching mouths while the voice
+    // plays. The video underneath was recorded while talking, so its own mouth and jaw must never show through:
+    // they move with the original recording's words, not the agent's.
+    if (this.items && this.items.length) {
+      this.patchAlpha = Math.min(1, this.patchAlpha + dt / FADE_IN_MS);
+      this._choose(ts, a);
+    }
 
     this._draw(ts);
     if (this.onStateChange) {

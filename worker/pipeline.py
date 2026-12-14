@@ -239,7 +239,8 @@ def patch_geometry(an: Analysis, anchors: np.ndarray) -> PatchGeometry:
     x0 = lx0 - 0.42 * lw
     x1 = lx1 + 0.42 * lw
     y0 = nose[1] + 0.12 * (ly0 - nose[1])
-    y1 = chin[1] + 0.15 * max(chin[1] - ly0, 1.0)
+    # Room below the chin (mouth wide open), so the chin stays inside the opaque part of the mask
+    y1 = chin[1] + 0.32 * max(chin[1] - ly0, 1.0)
     xi, yi = int(math.floor(x0)), int(math.floor(y0))
     w = int(math.ceil(x1 - xi))
     h = int(math.ceil(y1 - yi))
@@ -248,21 +249,29 @@ def patch_geometry(an: Analysis, anchors: np.ndarray) -> PatchGeometry:
     return PatchGeometry(x0=xi, y0=yi, w=w, h=h, mouth_cx=(lx0 + lx1) / 2 - xi, mouth_cy=(ly0 + ly1) / 2 - yi)
 
 
-def soft_mask(geo: PatchGeometry) -> np.ndarray:
-    """Soft mask centred on the mouth: a short fade above it, a longer one down to the chin.
+def _smoothstep(t: np.ndarray) -> np.ndarray:
+    t = np.clip(t, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
 
-    It is fully opaque around the lips and reaches zero before every edge of the patch.
+
+def soft_mask(geo: PatchGeometry) -> np.ndarray:
+    """Soft mask over the whole lower face: lips, cheeks beside them, chin and jaw.
+
+    It is fully opaque from the upper lip down past the chin, so the jaw and chin come from the same mouth image
+    as the lips and move with the voice. (A mask that faded out across the chin let the jaw of the video
+    underneath show through, and that jaw moves with the original recording's words, not the agent's.)
+    It fades in below the nose, at the sides, and on the neck below the chin, and reaches zero before every edge.
     """
     cx, cy = float(geo.mouth_cx), float(geo.mouth_cy)
     ax = max(min(cx, geo.w - cx) - 2.0, 2.0)
-    a_top = max(cy - 2.0, 2.0)
-    a_bot = max(geo.h - cy - 2.0, 2.0)
     yy, xx = np.mgrid[0:geo.h, 0:geo.w].astype(np.float32)
-    ay = np.where(yy < cy, a_top, a_bot)
-    d = np.sqrt(((xx - cx) / ax) ** 2 + ((yy - cy) / ay) ** 2)
-    soft = 0.5  # fraction of the radius used for the fade (wider = softer seam)
-    t = np.clip((1.0 - d) / soft, 0.0, 1.0)
-    return (t * t * (3.0 - 2.0 * t)).astype(np.float32)  # smoothstep
+    top = _smoothstep(yy / max(0.6 * cy, 2.0))                          # below the nose to the upper lip
+    bottom = _smoothstep((geo.h - 2.0 - yy) / max(0.16 * geo.h, 2.0))  # on the neck, below the chin
+    nx = np.abs(xx - cx) / ax
+    below = np.clip((yy - cy) / max(geo.h - cy, 1.0), 0.0, 1.0)
+    limit = 1.0 - 0.25 * below                                          # the face narrows towards the chin
+    sides = _smoothstep((limit - nx) / 0.4)
+    return (top * bottom * sides).astype(np.float32)
 
 
 def warp_patch(frame: np.ndarray, m_canon: np.ndarray, geo: PatchGeometry) -> np.ndarray:
@@ -311,8 +320,8 @@ def talk_window(an: Analysis, length: int) -> tuple[int, int] | None:
     """The loop played while the avatar speaks: natural head movement, mouth mostly closed underneath.
 
     Head movement is aimed at the livelier end of the video (the 70th percentile of window averages), not the
-    most extreme, so nods and tilts look like conversation rather than restlessness. A mostly closed mouth matters
-    because the jaw below the mouth image comes from this loop.
+    most extreme, so nods and tilts look like conversation rather than restlessness. The mouth images now cover
+    the jaw and chin too, but a mostly closed mouth underneath still keeps the cheeks at the edge of the mask calm.
     """
     n = an.n
     length = min(length, n)
