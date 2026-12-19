@@ -112,11 +112,25 @@ def create_app() -> FastAPI:
             "Content-Security-Policy": f"frame-ancestors 'self' {origins}".strip(),
         })
 
-    app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
+    app.mount("/static", NoCacheStaticFiles(directory=WEB_DIR), name="static")
     app.mount("/media/avatars", StaticFiles(directory=settings.avatars_dir, check_dir=False), name="avatars")
     app.mount("/media/ads", StaticFiles(directory=settings.ads_dir, check_dir=False), name="ads")
     app.mount("/media/intros", StaticFiles(directory=settings.intros_dir, check_dir=False), name="intros")
     return app
+
+
+class NoCacheStaticFiles(StaticFiles):
+    """The app's own scripts and styles: browsers must check for a newer version on every page load.
+
+    Without this, browsers keep using a cached copy for a while after a deploy (the files carry no caching
+    instructions), so viewers can run old code against new avatar packs. The check is cheap: unchanged files
+    answer 304 Not Modified.
+    """
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
 
 
 app = create_app()

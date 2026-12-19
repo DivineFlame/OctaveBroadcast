@@ -44,6 +44,16 @@
   // Voice-driven head motion (degrees / fraction of the frame height)
   var NOD_DEG = 1.3;          // a nod on a stressed word, at full loudness
   var NOD_GAP_MS = 380;       // at most one nod this often
+  // Still posture: head movement (only the head moves; the neck bends, the shoulders stay)
+  var DRIFT_DEG = 0.9;        // slow tilt, degrees
+  var DRIFT_SHIFT = 0.012;    // slow side-to-side and up-down drift, in face heights
+  var NOD_SHIFT = 0.03;       // how far a nod dips the head, in face heights
+  var EDGE_ZOOM = 0.04;       // crop this much tighter so moving edges never show
+  // Eyes: blinks and small glances
+  var BLINK_MS = [55, 25, 85];          // closing, closed, opening
+  var BLINK_GAP_MS = [2500, 5500];      // time between blinks (random in this range)
+  var GLANCE_GAP_MS = [1400, 4000];     // time between glances
+  var GLANCE_X = 0.06, GLANCE_Y = 0.02; // how far the eyes move, in eye widths
   var JAW_CHIN_MAX = 12;      // jaw glide: furthest a mouth image's chin is moved (patch pixels)
   var JAW_LIP_MAX = 3;        // and its lower lip
   var LIFT = 0.006;           // how far the head dips with a nod (fraction of the frame height)
@@ -178,6 +188,8 @@
     this.modeChangedAt = 0;
     this.lastTs = 0;
     this.head = { pitch: 0, pitchV: 0, roll: 0, rollV: 0, amount: 0, lastNod: -1e9, envFast: 0, envSlow: 0 };
+    this.eyes = { nextBlink: 1500, blinkAt: -1e9, double: false, gx: 0, gy: 0, tx: 0, ty: 0, nextGlance: 2000 };
+    this.phase = Math.random() * 100;   // so two avatars on one page don't move in step
   };
 
   /**
@@ -257,6 +269,7 @@
     // Closed-mouth reference used when speech pauses
     this.openS = this.openQ[1];
     this.widthS = this.widthQ[10];
+    this.stillFace = still && still.face ? this._prepareFace(still.face) : null;
     // Jaw glide: packs that record where the lips and chin sit in each mouth image
     this.jaw = m.jaw && items.length && items[0].length >= 8 ? m.jaw : null;
     this._warp = { cur: null, prev: null };
@@ -561,6 +574,7 @@
       // Head-and-shoulders crop with the canvas's shape: eyes 38% from the top, face centred left-right
       var f = this.face, aspect = cw / ch;
       var cropH = Math.max(f.h * 3.6, fh * 0.5);   // never zoom in so far that the video looks soft
+      if (this.stillFace && this.headMotion) cropH = Math.min(cropH, fh) * (1 - EDGE_ZOOM);
       var cropW = cropH * aspect;
       // Keep the face centred: the crop may not run past the side nearest the face
       var maxW = 2 * Math.min(f.x, fw - f.x);
@@ -724,6 +738,7 @@
     ctx.globalAlpha = 1;
     ctx.fillStyle = "#000";
     ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+    if (this.stillFace) { this._drawStill(ts, v); return; }
 
     var hm = this._headMatrix(ts, v);
     var x = Math.min(1, (ts - this.modeChangedAt) / LOOP_XFADE_MS);
@@ -753,6 +768,225 @@
     }
     ctx.globalAlpha = 1;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
+  };
+
+  // ------------------------------------------------------------------ still posture: head and eyes
+
+  AvatarRenderer.prototype._prepareFace = function (face) {
+    var chin = face.chin, eyes = face.eyes || [];
+    var mid = eyes.length === 2
+      ? [(eyes[0].upper[0] + eyes[1].upper[0]) / 2, (eyes[0].upper[1] + eyes[1].upper[1]) / 2]
+      : [chin[0], chin[1] - 200];
+    var faceH = Math.max(chin[1] - mid[1], 20);
+    var out = {
+      chin: chin, faceH: faceH,
+      pivot: [chin[0], chin[1] + 0.35 * faceH],   // the neck: the head turns around here
+      bendTop: chin[1] + 0.05 * faceH,            // above this the picture moves with the head...
+      bendBottom: chin[1] + 0.6 * faceH,          // ...below this it stays; in between the neck bends
+      eyes: [],
+    };
+    eyes.forEach(function (e) {
+      var x0 = Math.min(e.outer[0], e.inner[0]), x1 = Math.max(e.outer[0], e.inner[0]);
+      var w = x1 - x0, lid = e.lower[1] - e.upper[1];
+      // Skip eyes the tracker didn't place sensibly (blinks need a real eye opening)
+      if (!(w > 6 && lid > 1 && e.brow[1] < e.upper[1])) return;
+      var top = e.brow[1] + 0.45 * (e.upper[1] - e.brow[1]);
+      var bottom = e.lower[1] + 0.7 * lid;
+      var pad = 0.45 * w;
+      out.eyes.push({
+        x: Math.floor(x0 - pad), y: Math.floor(top), w: Math.ceil(w + 2 * pad), h: Math.ceil(bottom - top),
+        width: w, upper: e.upper[1], lower: e.lower[1], cx: (x0 + x1) / 2, cy: (e.upper[1] + e.lower[1]) / 2,
+        corners: [e.outer, e.inner], top: top, bottom: bottom,
+        canvas: null, work: null, mask: null,
+      });
+    });
+    return out;
+  };
+
+  /** Head pose for now: tilt (radians) and shift (frame pixels), from slow drift plus nods. */
+  AvatarRenderer.prototype._headPose = function (ts) {
+    var f = this.stillFace, h = this.head;
+    if (!this.headMotion || !f) return { rot: 0, tx: 0, ty: 0 };
+    var t = ts / 1000 + this.phase;
+    var lively = 0.6 + 0.4 * (h ? h.amount : 0);            // a little more movement while speaking
+    var tilt = DRIFT_DEG * (0.6 * Math.sin(t * 0.31) + 0.4 * Math.sin(t * 0.53 + 1.3)) * lively;
+    var tx = DRIFT_SHIFT * f.faceH * (0.7 * Math.sin(t * 0.23 + 0.5) + 0.3 * Math.sin(t * 0.61)) * lively;
+    var ty = 0.5 * DRIFT_SHIFT * f.faceH * Math.sin(t * 0.41 + 2.0) * lively;
+    if (h) ty += (h.pitch * h.amount / NOD_DEG) * NOD_SHIFT * f.faceH;   // nods
+    return { rot: tilt * Math.PI / 180, tx: tx, ty: ty };
+  };
+
+  /** The head transform scaled by w (0 = not moved, 1 = the whole head movement), in frame pixels. */
+  function headMatrix(pose, pivot, w) {
+    var r = pose.rot * w, c = Math.cos(r), s = Math.sin(r);
+    var px = pivot[0], py = pivot[1];
+    return [c, s, -s, c, px - c * px + s * py + pose.tx * w, py - s * px - c * py + pose.ty * w];
+  }
+
+  AvatarRenderer.prototype._drawStill = function (ts, v) {
+    var ctx = this.ctx, f = this.stillFace, img = this.poster;
+    var pose = this._headPose(ts);
+    var self = this;
+    var place = function (m) {   // view, then head movement m, then frame pixels
+      ctx.setTransform(v.s, 0, 0, v.s, v.ox, v.oy);
+      ctx.transform(m[0], m[1], m[2], m[3], m[4], m[5]);
+    };
+    var H = headMatrix(pose, f.pivot, 1);
+    ctx.globalAlpha = 1;
+    // Head and everything above the chin: one piece, moved with the head
+    var yA = Math.max(0, Math.min(v.fh, Math.floor(f.bendTop)));
+    var yB = Math.max(yA, Math.min(v.fh, Math.ceil(f.bendBottom)));
+    if (yA > 0) { place(H); ctx.drawImage(img, 0, 0, v.fw, yA + 1, 0, 0, v.fw, yA + 1); }
+    // The neck bends: thin bands moved a little less the lower they are (1 px overlap, so no gaps)
+    var band = 6;
+    for (var y = yA; y < yB; y += band) {
+      var t = (y + band / 2 - yA) / Math.max(yB - yA, 1);
+      var w = 1 - t * t * (3 - 2 * t);
+      place(headMatrix(pose, f.pivot, w));
+      var hgt = Math.min(band + 1, v.fh - y);
+      ctx.drawImage(img, 0, y, v.fw, hgt, 0, y, v.fw, hgt);
+    }
+    // Shoulders and below stay where they are
+    if (yB < v.fh) { place([1, 0, 0, 1, 0, 0]); ctx.drawImage(img, 0, yB, v.fw, v.fh - yB, 0, yB, v.fw, v.fh - yB); }
+
+    // Eyes (blinks and glances) and the mouth move with the head
+    this._drawEyes(ts, place, H);
+    if (this.patchAlpha > 0.001 && this.cur >= 0) {
+      var t2 = this._faceMatrix(this.loops.talk);
+      place(H);
+      ctx.transform(t2[0], t2[1], t2[2], t2[3], t2[4], t2[5]);
+      var blend = Math.min(1, (ts - this.blendStart) / BLEND_MS);
+      if (this.prev >= 0 && blend < 1) {
+        self._drawItem(this.prev, this.patchAlpha, "prev");
+        self._drawItem(this.cur, this.patchAlpha * blend, "cur");
+      } else {
+        self._drawItem(this.cur, this.patchAlpha, "cur");
+      }
+    }
+    ctx.globalAlpha = 1;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+  };
+
+  function rand(a, b) { return a + Math.random() * (b - a); }
+
+  /** Blink amount 0..1 and glance offset (eye widths) for now. */
+  AvatarRenderer.prototype._eyeState = function (ts) {
+    var e = this.eyes;
+    if (ts >= e.nextBlink) {
+      e.blinkAt = ts;
+      var total = BLINK_MS[0] + BLINK_MS[1] + BLINK_MS[2];
+      // Now and then a double blink
+      e.nextBlink = ts + (e.double ? total + 120 : rand(BLINK_GAP_MS[0], BLINK_GAP_MS[1]));
+      e.double = !e.double && Math.random() < 0.15;
+      if (e.double) e.nextBlink = ts + total + 120;
+    }
+    var dt = ts - e.blinkAt, blink = 0;
+    if (dt < BLINK_MS[0]) blink = dt / BLINK_MS[0];
+    else if (dt < BLINK_MS[0] + BLINK_MS[1]) blink = 1;
+    else if (dt < BLINK_MS[0] + BLINK_MS[1] + BLINK_MS[2]) blink = 1 - (dt - BLINK_MS[0] - BLINK_MS[1]) / BLINK_MS[2];
+    // Glances: quick small moves, mostly back to the viewer; steadier on the viewer while speaking
+    if (ts >= e.nextGlance) {
+      var look = this.speaking ? Math.random() < 0.35 : Math.random() < 0.6;
+      e.tx = look ? rand(-1, 1) * GLANCE_X : 0;
+      e.ty = look ? rand(-1, 0.6) * GLANCE_Y : 0;
+      e.nextGlance = ts + rand(GLANCE_GAP_MS[0], GLANCE_GAP_MS[1]);
+    }
+    var k = 1 - Math.exp(-16 / 35);   // eyes jump quickly to a new spot (a saccade)
+    e.gx += (e.tx - e.gx) * k;
+    e.gy += (e.ty - e.gy) * k;
+    return { blink: blink * blink * (3 - 2 * blink), gx: e.gx, gy: e.gy };
+  };
+
+  AvatarRenderer.prototype._drawEyes = function (ts, place, H) {
+    var f = this.stillFace;
+    if (!f.eyes.length || !this.headMotion) return;
+    var st = this._eyeState(ts);
+    if (st.blink < 0.01 && Math.abs(st.gx) < 0.004 && Math.abs(st.gy) < 0.004) return;   // eyes as in the picture
+    var ctx = this.ctx, img = this.poster;
+    place(H);
+    for (var i = 0; i < f.eyes.length; i++) {
+      var e = f.eyes[i];
+      if (!e.canvas) this._eyeCanvases(e);
+      // Held glances and open eyes don't change: rebuild the eye only when its state changes
+      var key = st.blink.toFixed(2) + ":" + st.gx.toFixed(3) + ":" + st.gy.toFixed(3);
+      if (e.key === key) { ctx.drawImage(e.canvas, e.x, e.y); continue; }
+      e.key = key;
+      var g = e.work.getContext("2d");
+      // 1) The eye with its opening shifted a little (a glance), the shift fading out towards the lids
+      g.globalCompositeOperation = "source-over";
+      g.clearRect(0, 0, e.w, e.h);
+      g.drawImage(img, e.x, e.y, e.w, e.h, 0, 0, e.w, e.h);
+      if (Math.abs(st.gx) >= 0.004 || Math.abs(st.gy) >= 0.004) {
+        var m = e.mask.getContext("2d");
+        m.globalCompositeOperation = "source-over";
+        m.clearRect(0, 0, e.w, e.h);
+        m.drawImage(img, e.x - st.gx * e.width, e.y - st.gy * e.width, e.w, e.h, 0, 0, e.w, e.h);
+        m.globalCompositeOperation = "destination-in";
+        m.drawImage(e.opening, 0, 0);
+        g.drawImage(e.mask, 0, 0);
+      }
+      // 2) The blink: the upper lid comes down over the opening
+      var c = e.canvas.getContext("2d");
+      c.globalCompositeOperation = "source-over";
+      c.clearRect(0, 0, e.w, e.h);
+      var top = 0, up = e.upper - e.y, lo = e.lower - e.y, close = up + st.blink * (lo - up);
+      var rows = [[top, up, top, close], [up, lo, close, lo], [lo, e.h, lo, e.h]];
+      for (var r = 0; r < rows.length; r++) {
+        var s0 = rows[r][0], s1 = rows[r][1], d0 = rows[r][2], d1 = rows[r][3];
+        if (s1 - s0 < 0.5 || d1 - d0 < 0.5) continue;
+        c.drawImage(e.work, 0, s0, e.w, s1 - s0, 0, d0, e.w, d1 - d0);
+      }
+      // A closed eye shows its lash line
+      if (st.blink > 0.5) {
+        var a0 = e.corners[0], a1 = e.corners[1];
+        var mx = (a0[0] + a1[0]) / 2 - e.x;
+        c.globalCompositeOperation = "source-over";
+        c.strokeStyle = "rgba(45,28,22," + (0.28 * (st.blink - 0.5) * 2).toFixed(3) + ")";
+        c.lineWidth = Math.max(1, e.width * 0.03);
+        c.lineCap = "round";
+        c.beginPath();
+        c.moveTo(a0[0] - e.x, a0[1] - e.y);
+        c.quadraticCurveTo(mx, close + 0.25 * (lo - up), a1[0] - e.x, a1[1] - e.y);
+        c.stroke();
+      }
+      // Only an eye-shaped area changes, fading into the face around it (no straight edges)
+      c.globalCompositeOperation = "destination-in";
+      c.drawImage(e.sides, 0, 0);
+      ctx.drawImage(e.canvas, e.x, e.y);
+    }
+  };
+
+  AvatarRenderer.prototype._eyeCanvases = function (e) {
+    var make = function () { var c = document.createElement("canvas"); c.width = e.w; c.height = e.h; return c; };
+    e.canvas = make(); e.work = make(); e.mask = make();
+    // Soft oval over the eye opening (for glances)
+    e.opening = make();
+    var o = e.opening.getContext("2d");
+    var rx = e.width * 0.55, ry = Math.max((e.lower - e.upper) * 0.75, 2);
+    o.save();
+    o.translate(e.cx - e.x, e.cy - e.y);
+    o.scale(1, ry / rx);
+    var grad = o.createRadialGradient(0, 0, 0, 0, 0, rx);
+    grad.addColorStop(0, "rgba(0,0,0,1)");
+    grad.addColorStop(0.7, "rgba(0,0,0,1)");
+    grad.addColorStop(1, "rgba(0,0,0,0)");
+    o.fillStyle = grad;
+    o.fillRect(-rx, -rx, 2 * rx, 2 * rx);
+    o.restore();
+    // Eye-shaped soft area (for blinks): solid over the eye and its lids, fading out on the skin around it
+    e.sides = make();
+    var sgc = e.sides.getContext("2d");
+    var ex = e.width * 0.78, ey = Math.max((e.bottom - e.top) / 2, 2);
+    sgc.save();
+    sgc.translate(e.cx - e.x, (e.top + e.bottom) / 2 - e.y);
+    sgc.scale(1, ey / ex);
+    var rg = sgc.createRadialGradient(0, 0, 0, 0, 0, ex);
+    rg.addColorStop(0, "rgba(0,0,0,1)");
+    rg.addColorStop(0.68, "rgba(0,0,0,1)");
+    rg.addColorStop(1, "rgba(0,0,0,0)");
+    sgc.fillStyle = rg;
+    sgc.fillRect(-ex, -ex, 2 * ex, 2 * ex);
+    sgc.restore();
   };
 
   window.AvatarRenderer = AvatarRenderer;

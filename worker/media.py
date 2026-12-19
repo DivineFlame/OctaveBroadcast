@@ -39,8 +39,14 @@ def probe(path: Path) -> dict:
 
 
 def normalize_video(src: Path, dst: Path, fps: int, max_height: int) -> None:
-    """Constant frame rate, at most max_height tall (even size), no audio. Rotation metadata is applied."""
-    vf = f"fps={fps},scale=-2:'2*trunc(min({max_height},ih)/2)':flags=lanczos"
+    """Constant frame rate, the SHORT side at most max_height (even size), no audio. Rotation metadata is applied.
+
+    Limiting the short side keeps portrait (phone) videos at full face size: 720x1280 stays 720x1280 instead of
+    shrinking to 406x720, which made the face, and so the mouth images, small and soft.
+    """
+    m = int(max_height)
+    vf = (f"fps={fps},scale=w='if(gt(iw,ih),-2,2*trunc(min({m},iw)/2))'"
+          f":h='if(gt(iw,ih),2*trunc(min({m},ih)/2),-2)':flags=lanczos")
     _run([
         "ffmpeg", "-y", "-v", "error", "-i", str(src), "-vf", vf, "-an",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p", str(dst),

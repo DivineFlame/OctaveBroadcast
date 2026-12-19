@@ -68,6 +68,8 @@ class Analysis:
     roll: np.ndarray     # degrees
     sharp: np.ndarray    # Laplacian variance of the mouth area
     motion: np.ndarray   # head movement per frame / eye distance
+    change: np.ndarray   # how much the whole picture changed from the previous frame (0..1), for finding cuts
+    skin: np.ndarray     # (n, 3) mean Lab colour of the cheeks, NaN where no face
 
     @property
     def n(self) -> int:
@@ -117,6 +119,8 @@ def analyse_video(path: Path, detector: L.Detector, fps: int, report: Report) ->
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     pts_list, faces, opens, widths, yaws, rolls, sharps = [], [], [], [], [], [], []
+    changes, skins = [], []
+    prev_thumb = None
     nan_pts = np.full((L.NUM_POINTS, 2), np.nan, dtype=np.float32)
     i = 0
     last_report = 0.0
@@ -125,6 +129,10 @@ def analyse_video(path: Path, detector: L.Detector, fps: int, report: Report) ->
             ok, frame = cap.read()
             if not ok:
                 break
+            thumb = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (64, 64),
+                               interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+            changes.append(float(np.mean(np.abs(thumb - prev_thumb))) if prev_thumb is not None else 0.0)
+            prev_thumb = thumb
             pts, n_faces = detector.detect(frame, int(round(i * 1000.0 / fps)))
             usable = pts is not None and pts.shape[0] >= L.NUM_POINTS
             eye = _dist(pts[L.EYE_L_OUT], pts[L.EYE_R_OUT]) if usable else 0.0
@@ -150,6 +158,15 @@ def analyse_video(path: Path, detector: L.Detector, fps: int, report: Report) ->
                     sharps.append(float(cv2.Laplacian(gray, cv2.CV_64F).var()))
                 else:
                     sharps.append(0.0)
+                # Cheek colour: small boxes halfway between the nose and each side of the face
+                box = max(int(eye * 0.12), 2)
+                cols = []
+                for side in (L.FACE_L, L.FACE_R):
+                    cx, cy = (pts[L.NOSE_TIP] + pts[side]) / 2
+                    patch = frame[max(int(cy) - box, 0):int(cy) + box, max(int(cx) - box, 0):int(cx) + box]
+                    if patch.size:
+                        cols.append(cv2.cvtColor(patch, cv2.COLOR_BGR2LAB).reshape(-1, 3).mean(axis=0))
+                skins.append(np.mean(cols, axis=0) if cols else np.full(3, np.nan))
             else:
                 pts_list.append(nan_pts)
                 opens.append(np.nan)
@@ -157,6 +174,7 @@ def analyse_video(path: Path, detector: L.Detector, fps: int, report: Report) ->
                 yaws.append(np.nan)
                 rolls.append(np.nan)
                 sharps.append(np.nan)
+                skins.append(np.full(3, np.nan))
             faces.append(n_faces)
             i += 1
             now = time.monotonic()
@@ -182,7 +200,117 @@ def analyse_video(path: Path, detector: L.Detector, fps: int, report: Report) ->
         open=np.array(opens, dtype=np.float64), width_m=np.array(widths, dtype=np.float64),
         yaw=np.array(yaws, dtype=np.float64), roll=np.array(rolls, dtype=np.float64),
         sharp=np.array(sharps, dtype=np.float64), motion=motion,
+        change=np.array(changes, dtype=np.float64), skin=np.array(skins, dtype=np.float64),
     )
+
+
+# ---------------------------------------------------------------- shots (videos joined from several clips)
+
+
+def find_shots(an: Analysis) -> list[tuple[int, int]]:
+    """Split the video where the picture jumps: a cut between clips, or the face suddenly at another size or place.
+
+    A single-take recording is one shot. Videos joined from several clips (AI-generated ones often are) have a
+    cut every few seconds, and each clip frames and even renders the face a little differently.
+    """
+    n = an.n
+    if n < 2:
+        return [(0, n)]
+    change = np.nan_to_num(an.change, nan=0.0)
+    thresh = max(0.06, 8.0 * float(np.median(change[1:])))
+    eye = np.hypot(*(an.pts[:, L.EYE_R_OUT] - an.pts[:, L.EYE_L_OUT]).T)
+    mid = (an.pts[:, L.EYE_L_OUT] + an.pts[:, L.EYE_R_OUT]) / 2
+    cuts = [0]
+    for i in range(1, n):
+        jump = False
+        if an.valid[i] and an.valid[i - 1] and eye[i - 1] > 0:
+            size = abs(eye[i] / eye[i - 1] - 1.0)
+            move = float(np.hypot(*(mid[i] - mid[i - 1]))) / eye[i - 1]
+            jump = size > 0.12 or move > 0.35
+        if (change[i] > thresh or jump) and i - cuts[-1] >= an.fps // 2:
+            cuts.append(i)
+    cuts.append(n)
+    return [(cuts[k], cuts[k + 1]) for k in range(len(cuts) - 1)]
+
+
+@dataclass
+class ShotChoice:
+    use: np.ndarray            # (n,) bool: frames the avatar is built from
+    main: tuple[int, int]
+    shots: int                 # how many shots the video has
+    used: int                  # how many of them are used
+
+
+def choose_shots(an: Analysis, shots: list[tuple[int, int]]) -> ShotChoice:
+    """The best shot (closest, straight-on, sharp, with closed and open mouths), plus any that match it.
+
+    Matching means the same face size, the same cheek colour (lighting) and the same face shape, so mouth images
+    from those shots fit the main shot's face. Everything else is left out.
+    """
+    n = an.n
+    if len(shots) <= 1:
+        return ShotChoice(use=np.ones(n, dtype=bool), main=(0, n), shots=1, used=1)
+    eye = np.hypot(*(an.pts[:, L.EYE_R_OUT] - an.pts[:, L.EYE_L_OUT]).T)
+    mid_y = (an.pts[:, L.EYE_L_OUT, 1] + an.pts[:, L.EYE_R_OUT, 1]) / 2
+    lip_y = (an.pts[:, L.LIP_UP_OUT, 1] + an.pts[:, L.LIP_LO_OUT, 1]) / 2
+    shape = (lip_y - mid_y) / np.maximum(eye, 1e-6)     # eyes-to-mouth distance in eye widths
+    ok_open = an.valid & ~np.isnan(an.open)
+    spread_all = float(np.nanpercentile(an.open[ok_open], 90) - np.nanpercentile(an.open[ok_open], 10)) if ok_open.any() else 1.0
+    closed_all = float(np.nanpercentile(an.open[ok_open], 20)) if ok_open.any() else 0.0
+    stats = []
+    for s, e in shots:
+        v = np.flatnonzero(ok_open[s:e]) + s
+        if len(v) < an.fps * 1.5:
+            stats.append(None)
+            continue
+        o = an.open[v]
+        stats.append({
+            "eye": float(np.median(eye[v])),
+            "frontal": float(np.mean((np.abs(an.yaw[v]) < 0.08) & (np.abs(an.roll[v]) < 6.0))),
+            "spread": float(np.percentile(o, 90) - np.percentile(o, 10)),
+            "closed": float(np.percentile(o, 10)),
+            "sharp": float(np.median(an.sharp[v])),
+            "len": len(v),
+            "skin": np.nanmedian(an.skin[v], axis=0),
+            "shape": float(np.median(shape[v])),
+        })
+    good = [k for k, st in enumerate(stats) if st is not None]
+    if not good:
+        return ShotChoice(use=np.ones(n, dtype=bool), main=(0, n), shots=len(shots), used=len(shots))
+    max_eye = max(stats[k]["eye"] for k in good)
+    max_sharp = max(stats[k]["sharp"] for k in good) or 1.0
+
+    def score(st: dict) -> float:
+        return (1.5 * st["eye"] / max_eye + st["frontal"]
+                + min(1.0, st["spread"] / max(spread_all, 1e-6))
+                + 0.5 * st["sharp"] / max_sharp
+                + 0.5 * min(1.0, st["len"] / (4.0 * an.fps))
+                - (1.0 if st["closed"] > closed_all else 0.0))  # needs a closed mouth for the still picture
+
+    main_k = max(good, key=lambda k: score(stats[k]))
+    m = stats[main_k]
+    use = np.zeros(n, dtype=bool)
+    used = 0
+    for k in good:
+        st = stats[k]
+        match = k == main_k or (
+            abs(st["eye"] / m["eye"] - 1.0) < 0.10
+            and float(np.linalg.norm(st["skin"] - m["skin"])) < 6.0
+            and abs(st["shape"] - m["shape"]) < 0.03
+        )
+        if match:
+            s, e = shots[k]
+            use[s:e] = True
+            used += 1
+    return ShotChoice(use=use, main=shots[main_k], shots=len(shots), used=used)
+
+
+def longest_run(mask: np.ndarray) -> int:
+    best = run = 0
+    for v in mask:
+        run = run + 1 if v else 0
+        best = max(best, run)
+    return best
 
 
 # ---------------------------------------------------------------- canonical face space
@@ -427,6 +555,20 @@ def select_mouth_frames(an: Analysis, max_patches: int) -> list[int]:
 
 
 EYE_L_UP, EYE_L_LO, EYE_R_UP, EYE_R_LO = 159, 145, 386, 374
+# Each eye on the still picture: outer corner, inner corner, upper lid, lower lid, middle of the eyebrow
+EYE_POINTS = ((33, 133, 159, 145, 105), (263, 362, 386, 374, 334))
+
+
+def still_face(pts: np.ndarray) -> dict:
+    """Where the chin and eyes are on the still picture (frame pixels): for head movement, blinks and glances."""
+    def xy(i: int) -> list[float]:
+        return [round(float(pts[i][0]), 1), round(float(pts[i][1]), 1)]
+
+    return {
+        "chin": xy(L.CHIN),
+        "eyes": [{"outer": xy(o), "inner": xy(i), "upper": xy(u), "lower": xy(lo), "brow": xy(b)}
+                 for o, i, u, lo, b in EYE_POINTS],
+    }
 
 
 def still_frame(an: Analysis) -> int:
@@ -554,6 +696,10 @@ class BuildResult:
     talk_window: tuple[float, float]
     valid_ratio: float
     voice_sample: bool
+    still_time: float = 0.0
+    shots: int = 1                   # clips found in the video
+    shots_used: int = 1              # clips the avatar was built from
+    main_shot: tuple[float, float] = (0.0, 0.0)
 
 
 def build_avatar_pack(src: Path, pack_dir: Path, private_dir: Path, opts: Options, report: Report,
@@ -595,8 +741,16 @@ def build_avatar_pack(src: Path, pack_dir: Path, private_dir: Path, opts: Option
                 "Your face wasn't found clearly in enough of the video. Face the camera with even lighting."
             )
 
+        # A video joined from several clips: build only from the best clip and any that match it
+        shot = choose_shots(an, find_shots(an))
+        an.valid = an.valid & shot.use
+        if shot.used < shot.shots:
+            log.info("Using %d of %d shots (main %s)", shot.used, shot.shots, shot.main)
+
         report(57, "Choosing the idle, listening and speaking loops")
-        loop_len = int(opts.loop_seconds * opts.fps)
+        # Loops can't be longer than the longest stretch of usable frames (a clip may be only a few seconds)
+        run = longest_run(an.valid)
+        loop_len = min(int(opts.loop_seconds * opts.fps), max(int(2 * opts.fps), run - 2))
         idle = _window_from_range(an, opts.idle_range, "idle") if opts.idle_range else best_window(an, loop_len, 3.0)
         if idle is None:
             raise PipelineError("No calm section was found for the idle loop. Include 30 seconds of a calm idle pose.")
@@ -604,7 +758,7 @@ def build_avatar_pack(src: Path, pack_dir: Path, private_dir: Path, opts: Option
             listen = _window_from_range(an, opts.listen_range, "listening")
         else:
             listen = best_window(an, loop_len, 1.0, exclude=idle) or idle
-        talk = talk_window(an, int(8.0 * opts.fps)) or idle
+        talk = talk_window(an, min(int(8.0 * opts.fps), max(int(2 * opts.fps), run - 2))) or idle
 
         anchors = canonical_anchors(an)
         geo = patch_geometry(an, anchors)
@@ -717,7 +871,7 @@ def build_avatar_pack(src: Path, pack_dir: Path, private_dir: Path, opts: Option
                     "chin": [round(float(v), 3) for v in chin_fit]},
             # The steady posture: one straight-on picture and where the face is in it (canonical -> frame)
             "still": {"src": "still.jpg", "m": canon_to_frame(frame_transform(an.pts[still], anchors)),
-                      "t": round(still / opts.fps, 2)},
+                      "t": round(still / opts.fps, 2), "face": still_face(an.pts[still])},
             "stats": {
                 "open_q": [round(float(v), 4) for v in np.percentile(an.open[mouth_ok], q)],
                 "width_q": [round(float(v), 4) for v in np.percentile(an.width_m[mouth_ok], q)],
@@ -770,6 +924,10 @@ def build_avatar_pack(src: Path, pack_dir: Path, private_dir: Path, opts: Option
         talk_window=(talk[0] / opts.fps, talk[1] / opts.fps),
         valid_ratio=valid_ratio,
         voice_sample=voice_ok,
+        still_time=still / opts.fps,
+        shots=shot.shots,
+        shots_used=shot.used,
+        main_shot=(shot.main[0] / opts.fps, shot.main[1] / opts.fps),
     )
 
 
@@ -832,11 +990,14 @@ def process_avatar(avatar_id: str) -> None:
         _finish(avatar_id, "failed", f"Processing failed unexpectedly ({type(exc).__name__}). Check the worker logs.")
         return
 
-    note = (
-        f"Ready: {result.patch_count} mouth images; idle loop {result.idle_window[0]:.0f}-{result.idle_window[1]:.0f}s, "
-        f"listening loop {result.listen_window[0]:.0f}-{result.listen_window[1]:.0f}s, "
-        f"speaking movement {result.talk_window[0]:.0f}-{result.talk_window[1]:.0f}s"
-    )
+    note = f"Ready: {result.patch_count} mouth images; still picture at {result.still_time:.1f}s"
+    if result.shots > 1:
+        note += (f"; the video has {result.shots} separate clips: built from the clip at "
+                 f"{result.main_shot[0]:.0f}-{result.main_shot[1]:.0f}s"
+                 + (f" and {result.shots_used - 1} matching one(s)" if result.shots_used > 1 else ""))
+    note += (f"; idle loop {result.idle_window[0]:.0f}-{result.idle_window[1]:.0f}s, "
+             f"listening loop {result.listen_window[0]:.0f}-{result.listen_window[1]:.0f}s, "
+             f"speaking movement {result.talk_window[0]:.0f}-{result.talk_window[1]:.0f}s")
     if not result.voice_sample:
         note += "; no voice sample (the video has no usable audio)"
     if not settings.keep_source_video:
