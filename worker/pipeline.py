@@ -631,6 +631,24 @@ def color_match(patch: np.ndarray, mask: np.ndarray, ref_mu: np.ndarray, ref_sd:
     return cv2.cvtColor(np.clip(out, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
 
 
+def blend_into(patch: np.ndarray, base: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Seamless (Poisson) blend of a mouth image into the still picture's own lower face.
+
+    Inside, the mouth image keeps its detail (lips, teeth, jaw shape, shading); at the edges it takes the still
+    picture's exact brightness and colour. Mouth images come from other frames with other lighting, so without
+    this a darker shadow under the chin or a lighter cheek shows as a band where the image fades out.
+    """
+    m = (mask > 0.02).astype(np.uint8) * 255
+    m = cv2.erode(m, np.ones((3, 3), np.uint8))
+    x, y, w, h = cv2.boundingRect(m)
+    if w < 4 or h < 4 or x < 1 or y < 1 or x + w >= patch.shape[1] or y + h >= patch.shape[0]:
+        return patch
+    try:
+        return cv2.seamlessClone(patch, base, m, (x + w // 2, y + h // 2), cv2.NORMAL_CLONE)
+    except cv2.error:
+        return patch
+
+
 def soften(patch: np.ndarray, sigma: float = 0.4) -> np.ndarray:
     """A touch of blur so the mouth isn't crisper than the compressed video it is placed on."""
     return cv2.GaussianBlur(patch, (0, 0), sigma)
@@ -812,7 +830,10 @@ def build_avatar_pack(src: Path, pack_dir: Path, private_dir: Path, opts: Option
         else:
             ref_mu = ref_sd = None
         ordered = [f for f in picked if f in patches]
-        patch_imgs = [soften(color_match(patches[f], mask, ref_mu) if ref_mu is not None else patches[f])
+        # Blend every mouth image into the still picture's lower face, so its edges match it exactly
+        still_patch = ref_patches[0]
+        patch_imgs = [soften(blend_into(color_match(patches[f], mask, ref_mu) if ref_mu is not None else patches[f],
+                                        still_patch, mask))
                       for f in ordered]
 
         stage = tmp_dir / "pack"

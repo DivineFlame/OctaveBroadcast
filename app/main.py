@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -23,6 +23,27 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("octavebroadcast")
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+
+def _asset_version() -> str:
+    """A short fingerprint of the app's scripts and styles: it changes whenever a deploy changes any of them."""
+    import hashlib
+
+    h = hashlib.sha1()
+    for f in sorted(WEB_DIR.rglob("*")):
+        if f.is_file() and f.suffix in {".js", ".css"}:
+            h.update(f.relative_to(WEB_DIR).as_posix().encode())
+            h.update(f.read_bytes())
+    return h.hexdigest()[:10]
+
+
+def _page(name: str, version: str) -> str:
+    """An HTML page with its /static/ script and style addresses tagged with the asset version, so browsers
+    fetch the new code right after a deploy instead of reusing a cached older copy."""
+    html = (WEB_DIR / name).read_text(encoding="utf-8")
+    for ext in (".js", ".css"):
+        html = html.replace(ext + '"', f'{ext}?v={version}"')
+    return html
 
 
 def create_app() -> FastAPI:
@@ -91,13 +112,17 @@ def create_app() -> FastAPI:
     def admin_redirect():
         return RedirectResponse("/admin/")
 
+    version = _asset_version()
+    admin_html = _page("admin/index.html", version)
+    talk_html = _page("talk/index.html", version)
+
     @app.get("/admin/", include_in_schema=False)
     def admin_index():
-        return FileResponse(WEB_DIR / "admin" / "index.html", headers={"Cache-Control": "no-cache"})
+        return HTMLResponse(admin_html, headers={"Cache-Control": "no-cache"})
 
     @app.get("/t/{slug}", include_in_schema=False)
     def talk_page(slug: str):
-        return FileResponse(WEB_DIR / "talk" / "index.html", headers={
+        return HTMLResponse(talk_html, headers={
             "Cache-Control": "no-cache",
             "Content-Security-Policy": "frame-ancestors 'self'",
         })
@@ -107,7 +132,7 @@ def create_app() -> FastAPI:
         """The talk page for iframes on the websites listed in the play's embed settings."""
         play = db.query(Play).filter(Play.slug == slug.lower()).first()
         origins = " ".join(o for o in (play.embed_origins if play else "").split("\n") if o)
-        return FileResponse(WEB_DIR / "talk" / "index.html", headers={
+        return HTMLResponse(talk_html, headers={
             "Cache-Control": "no-cache",
             "Content-Security-Policy": f"frame-ancestors 'self' {origins}".strip(),
         })
