@@ -59,6 +59,15 @@ def test_build_pack_from_synthetic_video(synthetic_video, tmp_path):
     opens = [it[3] for it in manifest["items"]]
     assert min(opens) <= oq[5] and max(opens) >= oq[15]
     assert messages and messages[-1][0] >= 90
+    # Still posture: a straight, steady, closed-mouth frame (the calm stretch, 40-50 s) and where the face is in it
+    still = manifest["still"]
+    assert (pack / still["src"]).exists() and len(still["m"]) == 6
+    assert 39 <= still["t"] <= 51
+    # Jaw glide: every mouth image records its upper lip, lower lip and chin heights, in that order, inside it;
+    # opening the mouth lowers the lower lip and the chin
+    for it in manifest["items"]:
+        assert len(it) == 8 and 0 < it[5] < it[6] < it[7] < manifest["patch"]["h"]
+    assert manifest["jaw"]["lower_lip"][0] > 0 and manifest["jaw"]["chin"][0] > 0
 
 
 def test_rejects_short_video(tmp_path):

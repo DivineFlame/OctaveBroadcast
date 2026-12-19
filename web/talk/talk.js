@@ -390,6 +390,8 @@
     try {
       state.renderer = new window.AvatarRenderer($("avatar"), {
         motion: params.get("motion") === "always" ? "always" : "speech",
+        // Straight, still posture with nods by default; ?posture=video uses the recorded video loops
+        posture: params.get("posture") === "video" ? "video" : "still",
         headMotion: params.get("headmotion") !== "0",
         centerFace: params.get("frame") !== "full",
       });

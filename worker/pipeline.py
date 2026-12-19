@@ -6,6 +6,7 @@ Avatar pack (served publicly at /media/avatars/<id>/pack/):
   listen.mp4      listening loop (ping-pong, seamless)
   mouth_N.webp    sheets of mouth images (RGBA, soft edges) in a canonical face space
   poster.jpg      first idle frame
+  still.jpg       one straight, front-facing frame (mouth closed, eyes open): the avatar's steady posture
 A clean voice sample for cloning is written to the private folder.
 """
 from __future__ import annotations
@@ -425,6 +426,44 @@ def select_mouth_frames(an: Analysis, max_patches: int) -> list[int]:
     return sorted(int(f) for f in picked)
 
 
+EYE_L_UP, EYE_L_LO, EYE_R_UP, EYE_R_LO = 159, 145, 386, 374
+
+
+def still_frame(an: Analysis) -> int:
+    """The steadiest straight-on frame: facing the camera, head level, mouth closed, eyes open, sharp.
+
+    The avatar shows this one picture the whole time (with nods and the mouth images on top), so the head
+    never turns or winks the way the recording did.
+    """
+    idx = np.flatnonzero(an.valid & ~np.isnan(an.open) & ~np.isnan(an.sharp))
+    if len(idx) == 0:
+        raise PipelineError("Your face wasn't found clearly in the video.")
+    p = an.pts[idx]
+    eye = np.hypot(*(p[:, L.EYE_R_OUT] - p[:, L.EYE_L_OUT]).T)
+    eyes_open = (np.hypot(*(p[:, EYE_L_UP] - p[:, EYE_L_LO]).T) + np.hypot(*(p[:, EYE_R_UP] - p[:, EYE_R_LO]).T)) / (2 * eye)
+    mid_y = (p[:, L.EYE_L_OUT, 1] + p[:, L.EYE_R_OUT, 1]) / 2
+    nose_drop = (p[:, L.NOSE_TIP, 1] - mid_y) / eye           # head tilted up or down changes this
+    open_ = an.open[idx]
+    motion = np.nan_to_num(an.motion[idx], nan=1.0)
+    sharp = an.sharp[idx]
+    cost = (
+        (np.abs(an.yaw[idx]) / 0.04) ** 2                       # facing the camera
+        + (np.abs(an.roll[idx]) / 3.0) ** 2                     # head level
+        + (np.abs(nose_drop - np.median(nose_drop)) / 0.04) ** 2  # not looking up or down
+        + 4.0 * np.clip(open_ / max(np.percentile(open_, 15), 1e-3) - 1.0, 0, None) ** 2  # mouth closed
+        + 6.0 * np.clip(1.0 - eyes_open / max(np.median(eyes_open), 1e-3), 0, None) / 0.15  # eyes open, no blink
+        + (motion / max(np.median(motion), 1e-4)) * 0.5        # not mid-movement (no motion blur)
+        - 0.5 * sharp / max(np.median(sharp), 1e-3)             # crisp
+    )
+    return int(idx[int(np.argmin(cost))])
+
+
+def jaw_points(pts: np.ndarray, m: np.ndarray, geo: PatchGeometry) -> tuple[float, float, float]:
+    """Upper lip, lower lip and chin heights inside the mouth image (patch pixels)."""
+    ys = apply_affine(m, pts[[L.LIP_UP_OUT, L.LIP_LO_OUT, L.CHIN]])[:, 1] - geo.y0
+    return float(ys[0]), float(ys[1]), float(ys[2])
+
+
 def _masked_stats(lab: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     wsum = mask.sum()
     mu = (lab * mask[..., None]).reshape(-1, 3).sum(axis=0) / wsum
@@ -577,6 +616,7 @@ def build_avatar_pack(src: Path, pack_dir: Path, private_dir: Path, opts: Option
         listen_m = loop_transforms(an, *listen, anchors)
         talk_order = ping_pong(list(range(*talk)))
         talk_m = loop_transforms(an, *talk, anchors)
+        still = still_frame(an)
 
         # Pass 2: read the frames we need
         report(62, "Cutting your mouth images and loops")
@@ -584,11 +624,10 @@ def build_avatar_pack(src: Path, pack_dir: Path, private_dir: Path, opts: Option
         need_patch = set(picked)
         loop_jpegs: dict[int, bytes] = {}
         patches: dict[int, np.ndarray] = {}
-        ref_patches: list[np.ndarray] = []
-        ref_frames = set(range(idle[0], idle[1], max(1, (idle[1] - idle[0]) // 8)))
+        still_img = None
         cap = cv2.VideoCapture(str(norm))
         i = 0
-        last = max(need_loop | need_patch)
+        last = max(need_loop | need_patch | {still})
         try:
             while i <= last:
                 ok, frame = cap.read()
@@ -600,15 +639,17 @@ def build_avatar_pack(src: Path, pack_dir: Path, private_dir: Path, opts: Option
                         loop_jpegs[i] = buf.tobytes()
                 if i in need_patch:
                     patches[i] = warp_patch(frame, frame_transform(an.pts[i], anchors), geo)
-                if i in ref_frames and an.valid[i]:
-                    ref_patches.append(warp_patch(frame, frame_transform(an.pts[i], anchors), geo))
+                if i == still:
+                    still_img = frame.copy()  # full quality, not the loop's JPEG
                 i += 1
         finally:
             cap.release()
         missing = [k for k in need_loop if k not in loop_jpegs]
-        if missing:
+        if missing or still_img is None:
             raise PipelineError("Some frames of the video could not be read. Try exporting the video again.")
 
+        # The mouth images go on the still picture, so match their colour to its skin
+        ref_patches = [warp_patch(still_img, frame_transform(an.pts[still], anchors), geo)]
         if ref_patches:
             ring = skin_ring(mask)
             stats = [_masked_stats(cv2.cvtColor(p, cv2.COLOR_BGR2LAB).astype(np.float32), ring) for p in ref_patches]
@@ -638,6 +679,7 @@ def build_avatar_pack(src: Path, pack_dir: Path, private_dir: Path, opts: Option
         encode_frames(frames_for(talk_order), w, h, opts.fps, stage / "talk.mp4", crf=20)
         poster = cv2.imdecode(np.frombuffer(loop_jpegs[idle[0]], dtype=np.uint8), cv2.IMREAD_COLOR)
         cv2.imwrite(str(stage / "poster.jpg"), poster, [cv2.IMWRITE_JPEG_QUALITY, 88])
+        cv2.imwrite(str(stage / "still.jpg"), still_img, [cv2.IMWRITE_JPEG_QUALITY, 95])
 
         def canon_to_frame(m: np.ndarray) -> list[float]:
             inv = cv2.invertAffineTransform(m)
@@ -650,6 +692,12 @@ def build_avatar_pack(src: Path, pack_dir: Path, private_dir: Path, opts: Option
 
         mouth_ok = an.valid & ~np.isnan(an.open)
         q = np.linspace(0, 100, 21)
+        # Where the lips and chin sit in each mouth image, and how the lower lip and chin move as the mouth
+        # opens (a straight-line fit), so the browser can glide the jaw smoothly between images
+        jaw = [jaw_points(an.pts[f], frame_transform(an.pts[f], anchors), geo) for f in ordered]
+        opens = np.array([an.open[f] for f in ordered])
+        lower_fit = np.polyfit(opens, [j[1] for j in jaw], 1)
+        chin_fit = np.polyfit(opens, [j[2] for j in jaw], 1)
         manifest = {
             "version": 1,
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -657,11 +705,19 @@ def build_avatar_pack(src: Path, pack_dir: Path, private_dir: Path, opts: Option
             "frame": {"w": w, "h": h},
             "patch": {"x0": geo.x0, "y0": geo.y0, "w": geo.w, "h": geo.h},
             "sheets": sheet_names,
-            # Each item: [sheet index, x, y, mouth openness, mouth width] (openness/width are / eye distance)
+            # Each item: [sheet index, x, y, mouth openness, mouth width, upper lip y, lower lip y, chin y]
+            # (openness/width are / eye distance; lip and chin heights are patch pixels)
             "items": [
-                [s, x, y, round(float(an.open[f]), 4), round(float(an.width_m[f]), 4)]
-                for (s, x, y), f in zip(places, ordered)
+                [s, x, y, round(float(an.open[f]), 4), round(float(an.width_m[f]), 4),
+                 round(j[0], 1), round(j[1], 1), round(j[2], 1)]
+                for (s, x, y), f, j in zip(places, ordered, jaw)
             ],
+            # Lower lip and chin height for a given openness: [slope, intercept]
+            "jaw": {"lower_lip": [round(float(v), 3) for v in lower_fit],
+                    "chin": [round(float(v), 3) for v in chin_fit]},
+            # The steady posture: one straight-on picture and where the face is in it (canonical -> frame)
+            "still": {"src": "still.jpg", "m": canon_to_frame(frame_transform(an.pts[still], anchors)),
+                      "t": round(still / opts.fps, 2)},
             "stats": {
                 "open_q": [round(float(v), 4) for v in np.percentile(an.open[mouth_ok], q)],
                 "width_q": [round(float(v), 4) for v in np.percentile(an.width_m[mouth_ok], q)],

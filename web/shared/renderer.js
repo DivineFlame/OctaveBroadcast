@@ -44,7 +44,8 @@
   // Voice-driven head motion (degrees / fraction of the frame height)
   var NOD_DEG = 1.3;          // a nod on a stressed word, at full loudness
   var NOD_GAP_MS = 380;       // at most one nod this often
-  var SWAY_DEG = 0.7;         // slow side-to-side tilt while speaking
+  var JAW_CHIN_MAX = 12;      // jaw glide: furthest a mouth image's chin is moved (patch pixels)
+  var JAW_LIP_MAX = 3;        // and its lower lip
   var LIFT = 0.006;           // how far the head dips with a nod (fraction of the frame height)
 
   function loadImage(src) {
@@ -132,6 +133,9 @@
     this.maxDpr = options.maxDpr || 2;
     this.onStateChange = options.onStateChange || null;
     this.motion = options.motion === "always" ? "always" : "speech";
+    // "still": one straight-on picture of the person, with nods and the mouth images (the default when the
+    // avatar pack has one). "video": the idle, listening and speaking loops recorded from the video.
+    this.posture = options.posture === "video" ? "video" : "still";
     this.headMotion = options.headMotion !== false;
     this._moving = false;
     this.m = null;
@@ -185,13 +189,16 @@
     var res = await fetch(manifestUrl, { cache: "no-cache" });
     if (!res.ok) throw new Error("Avatar pack not found");
     var m = await res.json();
-    var hasTalk = !!(m.loops.talk && m.loops.talk.src);
-    var loopFiles = [m.loops.idle.src, m.loops.listen.src].concat(hasTalk ? [m.loops.talk.src] : []);
+    var still = this.posture === "still" && m.still && m.still.src ? m.still : null;
+    this.stillMode = !!still;
+    var hasTalk = !still && !!(m.loops.talk && m.loops.talk.src);
+    // A still posture needs only its picture and the mouth images: much less to download than the loops
+    var loopFiles = still ? [] : [m.loops.idle.src, m.loops.listen.src].concat(hasTalk ? [m.loops.talk.src] : []);
     // Reprocessing an avatar rewrites these files under the same names, and browsers keep them for a day.
     // Tag each address with this pack's build time, so a rebuilt pack never mixes with cached old files
     // (old mouth images with new positions put mouths in the wrong place).
     var ver = m.created_at ? "?v=" + encodeURIComponent(m.created_at) : "";
-    var files = [m.poster].concat(m.sheets, loopFiles).map(function (n) { return base + n + ver; });
+    var files = [still ? still.src : m.poster].concat(m.sheets, loopFiles).map(function (n) { return base + n + ver; });
     var sizes = await Promise.all(files.map(contentLength));
     var total = sizes.reduce(function (a, b) { return a + b; }, 0);
     var got = 0;
@@ -206,23 +213,32 @@
     var nSheets = m.sheets.length;
     var poster = await loadImage(urls[0]);
     var sheets = await Promise.all(urls.slice(1, 1 + nSheets).map(loadImage));
-    var idle = await loadVideo(urls[1 + nSheets]);
-    var listen = await loadVideo(urls[2 + nSheets]);
-    // Packs made before the speaking loop existed use the idle loop while speaking
-    var talk = hasTalk ? await loadVideo(urls[3 + nSheets]) : null;
+    var idle = null, listen = null, talk = null;
+    if (!still) {
+      idle = await loadVideo(urls[1 + nSheets]);
+      listen = await loadVideo(urls[2 + nSheets]);
+      // Packs made before the speaking loop existed use the idle loop while speaking
+      talk = hasTalk ? await loadVideo(urls[3 + nSheets]) : null;
+    }
     if (onProgress) onProgress(1);
     this.m = m;
     this.sheets = sheets;
     this.poster = poster;
-    this.loops = {
-      idle: { video: idle, info: m.loops.idle, mediaTime: null },
-      listen: { video: listen, info: m.loops.listen, mediaTime: null },
-    };
-    this.loops.talk = talk ? { video: talk, info: m.loops.talk, mediaTime: null } : this.loops.idle;
+    if (still) {
+      // One picture for every state: the head stays straight and only nods
+      var pose = { video: null, image: poster, info: { frames: 1, m: [still.m] }, mediaTime: null };
+      this.loops = { idle: pose, listen: pose, talk: pose };
+    } else {
+      this.loops = {
+        idle: { video: idle, info: m.loops.idle, mediaTime: null },
+        listen: { video: listen, info: m.loops.listen, mediaTime: null },
+      };
+      this.loops.talk = talk ? { video: talk, info: m.loops.talk, mediaTime: null } : this.loops.idle;
+    }
     this.mode = "talk";
     // Where supported, learn the exact timestamp of the frame on screen, so each mouth image is placed
     // with that frame's face position (currentTime can run a frame ahead of what is painted).
-    ["idle", "listen"].concat(talk ? ["talk"] : []).forEach(function (k) {
+    (still ? [] : ["idle", "listen"].concat(talk ? ["talk"] : [])).forEach(function (k) {
       var loop = this.loops[k];
       var v = loop.video;
       if (typeof v.requestVideoFrameCallback !== "function") return;
@@ -241,6 +257,9 @@
     // Closed-mouth reference used when speech pauses
     this.openS = this.openQ[1];
     this.widthS = this.widthQ[10];
+    // Jaw glide: packs that record where the lips and chin sit in each mouth image
+    this.jaw = m.jaw && items.length && items[0].length >= 8 ? m.jaw : null;
+    this._warp = { cur: null, prev: null };
     this.face = this._faceBox();
     this._resize();
     this._primeVideos();
@@ -305,11 +324,12 @@
   };
 
   AvatarRenderer.prototype._loopKeys = function () {
+    if (this.stillMode) return [];
     return this.loops.talk === this.loops.idle ? ["idle", "listen"] : ["idle", "listen", "talk"];
   };
 
   AvatarRenderer.prototype._setMoving = function (moving) {
-    if (moving === this._moving) return;
+    if (moving === this._moving || this.stillMode) return;
     this._moving = moving;
     var v = this.loops.talk.video;
     if (moving) {
@@ -578,6 +598,7 @@
 
   /** The face position (canonical -> frame) for the picture drawn for this loop right now. */
   AvatarRenderer.prototype._faceMatrix = function (loop) {
+    if (loop.image) return loop.info.m[0];
     // Until the video has a frame to show, the poster is drawn instead: it is the idle loop's first frame
     if (loop.video.readyState < 2) return this.loops.idle.info.m[0];
     return loop.info.m[this._frameIndex(loop)];
@@ -598,7 +619,6 @@
     if (a.speaking && h.envFast - h.envSlow > 0.18 && h.envFast > 0.45 && ts - h.lastNod > NOD_GAP_MS) {
       h.lastNod = ts;
       h.pitchV += NOD_DEG * 14 * Math.min(1, h.envFast);   // a downward nod (degrees per second)
-      h.rollV += (Math.random() - 0.5) * NOD_DEG * 6;       // with a slight, varied tilt
     }
     // Springs pull the head back to rest (critically damped-ish: no wobble)
     var k = 60, c = 13;
@@ -614,20 +634,13 @@
   AvatarRenderer.prototype._headMatrix = function (ts, v) {
     var h = this.head;
     if (!this.headMotion || !h || h.amount < 0.002) return null;
-    var t = ts / 1000;
-    var sway = SWAY_DEG * (0.6 * Math.sin(t * 0.83) + 0.4 * Math.sin(t * 1.37 + 1.1));
-    var rollDeg = (h.roll + sway) * h.amount;
-    var dip = h.pitch * h.amount;                       // nod: the head dips and returns
-    var rad = rollDeg * Math.PI / 180;
-    var cs = Math.cos(rad), sn = Math.sin(rad);
+    // Nods only: the head dips and returns on stressed words, with no side-to-side tilt or sway
+    var dip = h.pitch * h.amount;
     // Pivot at the neck (lower middle of the picture); zoom in slightly so edges never show
     var px = this.canvas.width * 0.5, py = this.canvas.height * 0.9;
     var z = 1 + 0.012 * h.amount;
     var dy = dip / NOD_DEG * LIFT * this.canvas.height * 1.6;
-    var a = z * cs, b = z * sn, c = -z * sn, d = z * cs;
-    var e = px - a * px - c * py;
-    var f = py - b * px - d * py + dy;
-    return [a, b, c, d, e, f];
+    return [z, 0, 0, z, px - z * px, py - z * py + dy];
   };
 
   AvatarRenderer.prototype._place = function (hm, a, b, c, d, e, f) {
@@ -644,19 +657,64 @@
     var ctx = this.ctx;
     ctx.globalAlpha = alpha;
     this._place(hm, v.s, 0, 0, v.s, v.ox, v.oy);
-    if (loop.video.readyState >= 2) {
+    if (loop.image) {
+      ctx.drawImage(loop.image, 0, 0, v.fw, v.fh);
+    } else if (loop.video.readyState >= 2) {
       ctx.drawImage(loop.video, 0, 0, v.fw, v.fh);
     } else {
       ctx.drawImage(this.poster, 0, 0, v.fw, v.fh);
     }
   };
 
-  AvatarRenderer.prototype._drawItem = function (idx, alpha) {
+  AvatarRenderer.prototype._drawItem = function (idx, alpha, slot) {
     if (idx < 0 || alpha <= 0.001) return;
     var it = this.items[idx];
     var p = this.m.patch;
     this.ctx.globalAlpha = alpha;
-    this.ctx.drawImage(this.sheets[it[0]], it[1], it[2], p.w, p.h, p.x0, p.y0, p.w, p.h);
+    var warped = this.jaw ? this._jawWarp(idx, slot) : null;
+    if (warped) this.ctx.drawImage(warped, p.x0, p.y0, p.w, p.h);
+    else this.ctx.drawImage(this.sheets[it[0]], it[1], it[2], p.w, p.h, p.x0, p.y0, p.w, p.h);
+  };
+
+  /**
+   * Jaw glide. Each mouth image has its own chin and lower-lip height; switching images would move the jaw in
+   * steps (and show two chins during the cross-fade). Instead, every image is stretched slightly so its chin
+   * and lower lip sit where a smoothly moving jaw should be for the current opening: the upper part of the
+   * image is untouched, the lip-to-chin and chin-to-neck bands are rescaled. Returns a canvas, or null.
+   */
+  AvatarRenderer.prototype._jawWarp = function (idx, slot) {
+    var it = this.items[idx], p = this.m.patch, jaw = this.jaw;
+    var ul = it[5], ll = it[6], ch = it[7], h = p.h;
+    if (!(ul > 1 && ll > ul && ch > ll && ch < h - 4)) return null;
+    var tLL = jaw.lower_lip[0] * this.openS + jaw.lower_lip[1];
+    var tCH = jaw.chin[0] * this.openS + jaw.chin[1];
+    // Move the chin all the way to the smooth jaw; the lower lip only part of the way (lip shapes stay real)
+    var dLL = Math.max(-JAW_LIP_MAX, Math.min(JAW_LIP_MAX, 0.5 * (tLL - ll)));
+    var dCH = Math.max(-JAW_CHIN_MAX, Math.min(JAW_CHIN_MAX, tCH - ch));
+    var nLL = Math.max(ul + 1, ll + dLL);
+    var nCH = Math.min(h - 4, Math.max(nLL + 2, ch + dCH));
+    var w = this._warp[slot];
+    var key = idx + ":" + Math.round(nLL * 4) + ":" + Math.round(nCH * 4);
+    if (w && w.key === key) return w.canvas;
+    if (!w) {
+      var cv = document.createElement("canvas");
+      cv.width = p.w;
+      cv.height = h;
+      w = this._warp[slot] = { canvas: cv, ctx: cv.getContext("2d"), key: "" };
+    }
+    w.key = key;
+    var g = w.ctx, sh = this.sheets[it[0]], sx = it[1], sy = it[2];
+    g.clearRect(0, 0, p.w, h);
+    // Bands: [0, upper lip] as is, [upper lip, lower lip], [lower lip, chin], [chin, bottom]. Whole-pixel
+    // edges on the destination, so the bands neither overlap nor leave a gap.
+    var src = [0, ul, ll, ch, h];
+    var dst = [0, Math.round(ul), Math.round(nLL), Math.round(nCH), h];
+    for (var k = 0; k < 4; k++) {
+      var s0 = src[k], s1 = src[k + 1], d0 = dst[k], d1 = dst[k + 1];
+      if (s1 - s0 < 0.5 || d1 - d0 < 1) continue;
+      g.drawImage(sh, sx, sy + s0, p.w, s1 - s0, 0, d0, p.w, d1 - d0);
+    }
+    return w.canvas;
   };
 
   AvatarRenderer.prototype._draw = function (ts) {
@@ -687,10 +745,10 @@
       );
       var blend = Math.min(1, (ts - this.blendStart) / BLEND_MS);
       if (this.prev >= 0 && blend < 1) {
-        this._drawItem(this.prev, alpha);
-        this._drawItem(this.cur, alpha * blend);
+        this._drawItem(this.prev, alpha, "prev");
+        this._drawItem(this.cur, alpha * blend, "cur");
       } else {
-        this._drawItem(this.cur, alpha);
+        this._drawItem(this.cur, alpha, "cur");
       }
     }
     ctx.globalAlpha = 1;
