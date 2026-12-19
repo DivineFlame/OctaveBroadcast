@@ -101,6 +101,9 @@ class Play(Base):
     ad_rotate_seconds: Mapped[int] = mapped_column(Integer, default=8, server_default="8")
     # Show the ads at all (switched in admin; when off the avatar gets the whole screen)
     ads_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=sa_true())
+    # Welcome clip played the moment a viewer taps Start, while the voice call connects (file in DATA_DIR/intros)
+    intro_file: Mapped[str] = mapped_column(String(80), default="", server_default="")
+    intro_seconds: Mapped[float] = mapped_column(Float, default=0.0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 

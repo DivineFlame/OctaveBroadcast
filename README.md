@@ -42,8 +42,12 @@ Guides: [DEPLOY_DOKPLOY.md](DEPLOY_DOKPLOY.md) (production) · [DOGRAH_SETUP.md]
 8. **Ads around the avatar:** per play, upload images or GIFs for the top, bottom, left and right of the talk page.
    Any size is fitted automatically (no cropping; animated GIFs stay animated), several ads on one side take turns,
    an optional link counts clicks. Phones show the top and bottom ads; embedded players show none.
-9. **Team and data:** several admin accounts; optional deletion of original videos after processing; optional
-   automatic deletion of old viewing records.
+9. **Welcome clip:** per play, upload a short recording in the agent's voice (about 4–6 seconds). It plays the
+   moment a viewer taps Start, with the avatar's lips moving to it, while the voice call connects (Dograh takes
+   several seconds), and fades out at the agent's first words. The viewer's microphone sends silence meanwhile,
+   so the agent doesn't hear the clip.
+10. **Team and data:** several admin accounts; optional deletion of original videos after processing; optional
+    automatic deletion of old viewing records.
 
 ## Project layout
 

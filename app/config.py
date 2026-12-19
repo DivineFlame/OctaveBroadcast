@@ -69,6 +69,11 @@ class Settings:
         return self.data_dir / "ads"
 
     @property
+    def intros_dir(self) -> Path:
+        """Welcome clips played while a call connects, served at /media/intros/<play id>/<file>"""
+        return self.data_dir / "intros"
+
+    @property
     def private_dir(self) -> Path:
         """Private per-avatar files (voice sample), only served to signed-in admins."""
         return self.data_dir / "private"
@@ -86,6 +91,7 @@ def get_settings() -> Settings:
         _settings.avatars_dir.mkdir(parents=True, exist_ok=True)
         _settings.private_dir.mkdir(parents=True, exist_ok=True)
         _settings.ads_dir.mkdir(parents=True, exist_ok=True)
+        _settings.intros_dir.mkdir(parents=True, exist_ok=True)
     return _settings
 
 

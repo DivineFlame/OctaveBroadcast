@@ -455,6 +455,7 @@
     var page = h("div", null, h("p", null, h("a", { href: "#/plays", text: "← All plays" })),
       h("h1", { text: isNew ? "New play" : p.name }), form);
     if (!isNew) page.appendChild(scriptCard(p));
+    if (!isNew) page.appendChild(introCard(p));
     if (!isNew) page.appendChild(adsCard(p));
     if (!isNew) page.appendChild(linkCard(p));
     if (!isNew) page.appendChild(embedCard(p));
@@ -470,6 +471,44 @@
     left: { label: "Left", hint: "Tall banner. Best: 400 × 1200 (1:3), e.g. 160 × 600. Not shown on phones." },
     right: { label: "Right", hint: "Tall banner. Best: 400 × 1200 (1:3), e.g. 160 × 600. Not shown on phones." },
   };
+
+  // Welcome clip: plays the moment a viewer taps Start, while the voice call connects
+  function introCard(p) {
+    var wrap = h("div", { class: "card" });
+    var data = null;
+    function act(promise) {
+      return promise.then(function (d) { data = d; render(); }).catch(function (e) { toast(e.message, true); render(); });
+    }
+    function render() {
+      var file = h("input", { type: "file", accept: "audio/*,.mp3,.wav,.m4a,.ogg,.webm" });
+      var upBtn = h("button", { type: "button", text: data.url ? "Replace" : "Upload", onclick: function () {
+        if (!file.files[0]) return toast("Choose a recording first", true);
+        var fd = new FormData();
+        fd.append("file", file.files[0]);
+        upBtn.disabled = true; upBtn.textContent = "Uploading…";
+        act(api("POST", "/api/plays/" + p.id + "/intro", fd)).then(function () { toast("Welcome clip saved"); });
+      } });
+      wrap.replaceChildren(
+        h("h2", { text: "Welcome clip", style: "margin-top:0" }),
+        h("p", { class: "hint", text: "Starting a voice call takes several seconds. A short recording in the agent's voice " +
+          "plays the moment a viewer taps Start, with the avatar's lips moving to it, and fades out when the agent " +
+          "starts talking. Keep it to about 4–6 seconds, for example \"Namaste! I'm Ananya. Just a moment while I get " +
+          "ready.\" Then the agent's script doesn't need to repeat the greeting." }),
+        data.url
+          ? h("div", { class: "row" },
+              h("audio", { controls: true, src: data.url, preload: "none" }),
+              h("span", { class: "hint", text: data.seconds.toFixed(1) + " seconds" }),
+              h("button", { type: "button", class: "danger", text: "Remove", onclick: function () {
+                if (confirm("Remove the welcome clip?")) act(api("DELETE", "/api/plays/" + p.id + "/intro")).then(function () { toast("Removed"); });
+              } }))
+          : h("p", { class: "hint", text: "No welcome clip: viewers wait silently while the call connects." }),
+        h("div", { class: "row", style: "margin-top:8px" }, file, upBtn,
+          h("span", { class: "hint", text: "MP3, WAV, M4A or OGG · up to 15 seconds are kept" })));
+    }
+    api("GET", "/api/plays/" + p.id + "/intro").then(function (d) { data = d; render(); })
+      .catch(function (e) { wrap.replaceChildren(h("p", { class: "hint", text: e.message })); });
+    return wrap;
+  }
 
   function adsCard(p) {
     var wrap = h("div", { class: "card" });

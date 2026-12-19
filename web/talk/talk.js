@@ -12,7 +12,8 @@
     if (!params.get("src")) params.set("src", "website");
   }
   var state = { run: null, widget: null, renderer: null, audioCtx: null, connected: false, ended: false,
-                connectedAt: 0, workflowRunId: null, blocked: "" };
+                connectedAt: 0, workflowRunId: null, blocked: "",
+                intro: null, introPlaying: false, micTracks: [] };
 
   function show(id, on) { $(id).hidden = !on; }
   function setStatus(text) { $("status").textContent = text || ""; }
@@ -59,6 +60,93 @@
     }
     if (state.audioCtx.state === "suspended") state.audioCtx.resume();
     return state.audioCtx;
+  }
+
+  // ------------------------------------------------------------------ welcome clip while the call connects
+  // Starting a call takes several seconds on the voice server. A short recording, already downloaded, plays
+  // the moment the viewer taps Start (the avatar's lips follow it) and fades out at the agent's first words.
+  // The viewer's microphone sends silence meanwhile, so the agent doesn't hear the clip as the viewer talking.
+
+  function watchMicrophone() {
+    var md = navigator.mediaDevices;
+    if (!md || typeof md.getUserMedia !== "function" || md._obWrapped) return;
+    var orig = md.getUserMedia.bind(md);
+    md.getUserMedia = function (constraints) {
+      return orig(constraints).then(function (stream) {
+        var tracks = stream.getAudioTracks();
+        state.micTracks = state.micTracks.concat(tracks);
+        if (state.introPlaying) tracks.forEach(function (t) { t.enabled = false; });
+        return stream;
+      });
+    };
+    md._obWrapped = true;
+  }
+
+  function setMicrophone(on) {
+    state.micTracks.forEach(function (t) { try { if (t.readyState === "live") t.enabled = on; } catch (e) { /* ignore */ } });
+  }
+
+  async function loadIntro(intro) {
+    if (!intro || !intro.url) return null;
+    try {
+      var res = await fetch(intro.url);
+      if (!res.ok) return null;
+      var el = new Audio();
+      el.preload = "auto";
+      el.dataset.obIgnore = "1";
+      el.src = URL.createObjectURL(await res.blob());   // fully downloaded: plays without waiting
+      return el;
+    } catch (e) {
+      return null;  // the page works without it
+    }
+  }
+
+  function playIntro() {
+    var el = state.intro;
+    if (!el || !state.renderer || !state.audioCtx) return;
+    var gain;
+    try { gain = state.renderer.attachElement(el); } catch (e) { return; }
+    gain.gain.cancelScheduledValues(state.audioCtx.currentTime);
+    gain.gain.setValueAtTime(1, state.audioCtx.currentTime);
+    state.introPlaying = true;
+    setMicrophone(false);
+    el.onended = function () { stopIntro(); };
+    try { el.currentTime = 0; } catch (e) { /* ignore */ }
+    var p = el.play();
+    if (p && p.catch) p.catch(function () { stopIntro(); });
+  }
+
+  function stopIntro() {
+    if (!state.introPlaying) return;
+    state.introPlaying = false;
+    setMicrophone(true);
+    var el = state.intro, gain = el && el._obGain;
+    if (gain && state.audioCtx) {
+      var now = state.audioCtx.currentTime;
+      gain.gain.cancelScheduledValues(now);
+      gain.gain.setValueAtTime(gain.gain.value, now);
+      gain.gain.linearRampToValueAtTime(0, now + 0.25);
+      setTimeout(function () { if (!state.introPlaying) el.pause(); }, 300);
+    } else if (el) {
+      el.pause();
+    }
+  }
+
+  /** Fade the clip out as soon as the agent's voice is actually audible on this stream. */
+  function stopIntroWhenAgentSpeaks(stream) {
+    if (!state.introPlaying || !state.audioCtx) return;
+    var an = state.audioCtx.createAnalyser();
+    an.fftSize = 512;
+    var src = state.audioCtx.createMediaStreamSource(stream);
+    src.connect(an);
+    var buf = new Float32Array(an.fftSize);
+    var timer = setInterval(function () {
+      if (!state.introPlaying) { clearInterval(timer); src.disconnect(); return; }
+      an.getFloatTimeDomainData(buf);
+      var e = 0;
+      for (var i = 0; i < buf.length; i++) e += buf[i] * buf[i];
+      if (Math.sqrt(e / buf.length) > 0.01) { clearInterval(timer); src.disconnect(); stopIntro(); }
+    }, 20);
   }
 
   function loadWidget(widget, context) {
@@ -128,6 +216,7 @@
   }
 
   function finish(seconds, message) {
+    stopIntro();
     var already = state.ended;
     if (!state.ended) {
       state.ended = true;
@@ -153,6 +242,7 @@
     // Everything here runs inside the tap, which phones require for audio and the microphone
     ensureAudio();
     if (state.renderer) state.renderer.unlock();
+    playIntro();
     if (state.ended) {
       // A new conversation (its run was opened when the previous one ended)
       state.ended = false;
@@ -162,6 +252,7 @@
     try {
       state.widget.start();
     } catch (e) {
+      stopIntro();
       setStatus("Could not start: " + e.message);
       return;
     }
@@ -323,8 +414,11 @@
       try {
         ensureAudio();
         state.renderer.attachStream(stream);
+        stopIntroWhenAgentSpeaks(stream);
       } catch (e) { console.error("[avatar] could not read agent audio", e); }
     });
+    watchMicrophone();
+    var introLoading = loadIntro(info.intro);
 
     try {
       state.run = await api("/api/public/runs", runBody());
@@ -341,6 +435,7 @@
     try {
       state.widget = await loadWidget(info.widget, state.run ? contextFor(state.run) : { play: slug });
       wireWidget(state.widget);
+      state.intro = await introLoading;
       // Everything is downloaded and the agent is loaded: only now can the viewer start
       $("start-label").textContent = "Tap to start";
       $("start").disabled = false;

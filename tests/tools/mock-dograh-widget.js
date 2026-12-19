@@ -47,7 +47,14 @@
     start: function () {
       call("onCallStart");
       if (cbs.onStatusChange) cbs.onStatusChange("connecting", "Connecting", "");
-      connectRemoteAudio().then(function () {
+      // Like the real widget: ask for the microphone, then connect after the server's set-up time
+      // (window.__mockConnectDelayMs, default 0)
+      var mic = navigator.mediaDevices && navigator.mediaDevices.getUserMedia
+        ? navigator.mediaDevices.getUserMedia({ audio: true }).then(function (s) { window.__mockMic = s; }, function () {})
+        : Promise.resolve();
+      mic.then(function () {
+        return new Promise(function (r) { setTimeout(r, window.__mockConnectDelayMs || 0); });
+      }).then(connectRemoteAudio).then(function () {
         if (cbs.onStatusChange) cbs.onStatusChange("connected", "Connected", "");
         window.__mockStartedAt = Date.now();
         call("onCallConnected", { agentId: "agent-mock", workflowRunId: "wf-mock-1", token: "tok" });

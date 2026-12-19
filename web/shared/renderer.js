@@ -23,14 +23,20 @@
   "use strict";
 
   var FADE_IN_MS = 120;        // the mouth image fades in once when the avatar first appears
-  var BLEND_MS = 55;           // cross-fade between two mouth images
-  var MIN_HOLD_MS = 45;        // shortest time a mouth image stays before the next one
-  var OPEN_ATTACK_MS = 18;     // how fast the mouth opens (time constant)
-  var OPEN_RELEASE_MS = 40;    // how fast it closes
+  var BLEND_MS = 45;           // cross-fade between two mouth images
+  var MIN_HOLD_MS = 60;        // shortest time a mouth image stays before the next one
+  var SWITCH_MARGIN = 0.004;   // a new mouth image must fit clearly better, not just a little (less jitter)
+  var OPEN_ATTACK_MS = 20;     // how fast the mouth opens (time constant)
+  var OPEN_RELEASE_MS = 30;    // how fast it closes
+  // Syllables: the mouth follows how far the voice is above its last dip, so it closes between syllables
+  // instead of hovering half open through connected speech (tuned on recorded agent speech)
+  var SYL_ATTACK_MS = 12, SYL_RELEASE_MS = 35;   // loudness envelope
+  var SYL_DIP_MS = 160, SYL_PEAK_MS = 450;       // how fast the remembered dip and peak follow the voice
+  var SYL_LEVEL_SHARE = 0.25;                    // the rest of the opening comes from the syllable contrast
   var PROCESS_LAG_MS = 60;     // the analysis window and smoothing already put the mouth about this far behind (measured)
   var WIDTH_MS = 90;           // how fast the lips spread or round
   var MAX_SYNC_DELAY_MS = 200; // the mouth waits for the speakers' delay, up to this much
-  var OPEN_MAX_Q = 0.9;        // loudest speech uses the 90th-percentile opening, not the widest in the video
+  var OPEN_MAX_Q = 0.97;       // loudest syllables use the 97th-percentile opening, not the widest in the video
   var LOOP_XFADE_MS = 300;
   var LISTEN_AFTER_MS = 800;
   var HANGOVER_MS = 150;
@@ -155,6 +161,7 @@
     this.history = [];      // recent analyses, to line the mouth up with what the speakers are playing
     this.openS = 0;
     this.widthS = 0;
+    this.syl = { env: 0, lo: 0, hi: 0.3 };   // syllable envelope, its recent dip and its recent peak
     this.lastVoiceAt = -1e9;
     this.speaking = false;
     this.patchAlpha = 0;
@@ -236,7 +243,25 @@
     this.widthS = this.widthQ[10];
     this.face = this._faceBox();
     this._resize();
+    this._primeVideos();
     return this;
+  };
+
+  /** Decode the first frames of every loop now, so the face moves the moment the first word arrives. */
+  AvatarRenderer.prototype._primeVideos = function () {
+    if (this.motion === "always") return;          // they start playing straight away anyway
+    this._loopKeys().forEach(function (k) {
+      var v = this.loops[k].video;
+      var p;
+      try { p = v.play(); } catch (e) { return; }  // muted videos may play before any tap
+      if (!p || !p.then) return;
+      var self = this;
+      p.then(function () {
+        if (k === "talk" && self._moving) return;   // the voice already started: keep playing
+        v.pause();
+        try { v.currentTime = 0; } catch (e) { /* ignore */ }
+      }, function () { /* not allowed before a tap: unlock() does it then */ });
+    }, this);
   };
 
   AvatarRenderer.prototype._resize = function () {
@@ -318,15 +343,22 @@
     this.sources.push(src);
   };
 
-  /** Read an <audio>/<video> element (preview mode). The element keeps playing to the speakers. */
+  /**
+   * Read an <audio>/<video> element (test mode, welcome clip). The element keeps playing to the speakers,
+   * through a gain node at el._obGain so it can be faded out.
+   */
   AvatarRenderer.prototype.attachElement = function (el) {
     if (!this.audioCtx) throw new Error("Call useAudioContext() first");
-    if (el._obSource) return;
+    if (el._obSource) return el._obGain;
     var src = this.audioCtx.createMediaElementSource(el);
+    var gain = this.audioCtx.createGain();
     src.connect(this.analyser);
-    src.connect(this.audioCtx.destination);
+    src.connect(gain);
+    gain.connect(this.audioCtx.destination);
     el._obSource = src;
+    el._obGain = gain;
     this.sources.push(src);
+    return gain;
   };
 
   AvatarRenderer.prototype.setCallActive = function (active) {
@@ -401,12 +433,20 @@
   // ------------------------------------------------------------------ choosing a mouth image
 
   AvatarRenderer.prototype._choose = function (now, a) {
-    var openness = Math.min(1, Math.pow(a.level, 0.7) * a.open) * OPEN_MAX_Q;
-    var targetOpen = a.voiced ? interpQ(this.openQ, openness) : this.openQ[1];
-    var targetWidth = a.voiced ? interpQ(this.widthQ, 0.15 + 0.7 * a.wide) : this.widthQ[10];
     // Time-based smoothing, so the mouth moves the same on 60 Hz and 120 Hz screens and never jitters
     var dt = Math.min(Math.max(now - (this._chooseTs || now), 0), 100);
     this._chooseTs = now;
+    // Syllable contrast: loudness above its recent dip, relative to its recent peak
+    var s = this.syl;
+    var lvl = a.voiced ? a.level : 0;
+    s.env += (lvl - s.env) * (1 - Math.exp(-dt / (lvl > s.env ? SYL_ATTACK_MS : SYL_RELEASE_MS)));
+    if (s.env < s.lo) s.lo = s.env; else s.lo += (s.env - s.lo) * (1 - Math.exp(-dt / SYL_DIP_MS));
+    if (s.env > s.hi) s.hi = s.env; else s.hi += (s.env - s.hi) * (1 - Math.exp(-dt / SYL_PEAK_MS));
+    var contrast = Math.max(0, Math.min(1, (s.env - s.lo) / Math.max(s.hi - s.lo, 0.12)));
+    var drive = a.voiced ? SYL_LEVEL_SHARE * s.env + (1 - SYL_LEVEL_SHARE) * contrast : 0;
+    var openness = Math.min(1, Math.pow(drive, 0.9) * a.open) * OPEN_MAX_Q;
+    var targetOpen = drive > 0.02 ? interpQ(this.openQ, openness) : this.openQ[1];
+    var targetWidth = a.voiced ? interpQ(this.widthQ, 0.15 + 0.7 * a.wide) : this.widthQ[10];
     var tau = targetOpen > this.openS ? OPEN_ATTACK_MS : OPEN_RELEASE_MS;
     this.openS += (targetOpen - this.openS) * (1 - Math.exp(-dt / tau));
     this.widthS += (targetWidth - this.widthS) * (1 - Math.exp(-dt / WIDTH_MS));
@@ -428,7 +468,8 @@
       this.curSince = now;
       return;
     }
-    if (best !== this.cur && now - this.curSince >= MIN_HOLD_MS && bestCost < curCost * 0.88) {
+    if (best !== this.cur && now - this.curSince >= MIN_HOLD_MS && curCost - bestCost > SWITCH_MARGIN &&
+        bestCost < curCost * 0.8) {
       this.prev = this.cur;
       this.cur = best;
       this.curSince = now;

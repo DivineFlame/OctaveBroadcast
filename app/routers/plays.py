@@ -177,7 +177,9 @@ def delete_play(play_id: str, user: User = Depends(current_user), db: Session = 
     db.delete(play)
     db.commit()
     from .ads import remove_play_ads
+    from .intro import remove_play_intro
     remove_play_ads(play_id)
+    remove_play_intro(play_id)
     return {"ok": True}
 
 

@@ -20,6 +20,7 @@ from ..models import Play, Run, User, WebhookEvent, utcnow
 from ..usage import play_availability
 from .ads import public_ads
 from .avatars import pack_url
+from .intro import public_intro
 from ..ratelimit import client_ip, public_limiter
 from ..security import current_user
 
@@ -245,6 +246,7 @@ def public_play(slug: str, request: Request, db: Session = Depends(get_db)):
         "poster_url": pack_url(avatar, "poster.jpg") if ready and avatar else None,
         "widget": {"src": play.widget_src, "attrs": json.loads(play.widget_attrs or "{}")} if play.widget_src else None,
         "ads": public_ads(play),
+        "intro": public_intro(play),
     }
 
 
